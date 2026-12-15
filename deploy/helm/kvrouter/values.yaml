@@ -1,0 +1,124 @@
+# Default values for kvrouter.
+# This is a YAML-formatted file.
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/dasuzuki1/kvrouter
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# Router configuration flags passed directly to cmd/kvrouter.
+router:
+  # List of upstream LLM backend URLs (joined with commas for -backends).
+  # A comma-separated string is also accepted (e.g. via --set).
+  backends:
+    - "http://vllm-inference-0.vllm-inference:8000"
+    - "http://vllm-inference-1.vllm-inference:8000"
+  # Routing strategy: prefix+load, prefix-only, round-robin, least-connections
+  strategy: "prefix+load"
+  # Canonical prefix block size in bytes (-block-size)
+  blockSize: 256
+  # Maximum prefix chunks hashed per request (-max-chunks)
+  maxChunks: 64
+  # KV-cache usage threshold for hard admission filter, 0.0-1.0 (-kv-threshold)
+  kvThreshold: 0.90
+  # Bounded-load multiplier relative to cluster average load (-bounded-load)
+  boundedLoad: 1.25
+  # Maximum backend waiting queue depth before shedding load, 0 = disabled (-max-queue-depth)
+  maxQueueDepth: 0
+  # Backend Prometheus /metrics scrape interval (-scrape-interval)
+  scrapeInterval: "250ms"
+  # Maximum retries on 503 or connection error before first byte (-max-retries)
+  maxRetries: 2
+  # TTL for cached prefix affinity entries (-prefix-ttl)
+  prefixTTL: "5m"
+  # Maximum entries in the prefix affinity store (-prefix-max-entries)
+  prefixMaxEntries: 100000
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# Graceful shutdown settings for draining in-flight SSE streams.
+terminationGracePeriodSeconds: 60
+preStopSleepSeconds: 5
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Prometheus Operator ServiceMonitor for scraping kvrouter /metrics.
+serviceMonitor:
+  enabled: true
+  interval: "15s"
+  scrapeTimeout: "10s"
+  labels: {}
+
+# KEDA ScaledObject targeting the upstream LLM inference Deployment (e.g. vLLM)
+# using KV-cache utilization and waiting-queue depth triggers.
+keda:
+  enabled: true
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: vllm-inference
+  prometheusServerAddress: "http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"
+  pollingInterval: 15
+  cooldownPeriod: 300
+  minReplicaCount: 1
+  maxReplicaCount: 8
+  triggers:
+    # Average vLLM GPU KV-cache utilization across pods in the release namespace.
+    vllmKVCacheUsageThreshold: "0.78"
+    # Average vLLM waiting request queue depth across pods in the release namespace.
+    vllmQueueWaitingThreshold: "2"
+    # Average backend KV-cache usage observed by kvrouter in the release namespace.
+    routerKVCacheUsageThreshold: "0.78"
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        # Fast scale-up to absorb traffic spikes before KV preemption cliffs.
+        scaleUp:
+          stabilizationWindowSeconds: 30
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+        # Slow scale-down to prevent KV-cache thrashing and cold-prefill churn.
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60

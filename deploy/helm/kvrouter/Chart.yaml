@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kvrouter
+description: Prefix-Aware LLM Inference Router & KV-Cache Pressure Autoscaler
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

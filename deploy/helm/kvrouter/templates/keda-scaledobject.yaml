@@ -1,0 +1,38 @@
+{{- if .Values.keda.enabled }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "kvrouter.fullname" . }}-vllm-autoscaler
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kvrouter.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: {{ .Values.keda.scaleTargetRef.apiVersion }}
+    kind: {{ .Values.keda.scaleTargetRef.kind }}
+    name: {{ .Values.keda.scaleTargetRef.name }}
+  pollingInterval: {{ .Values.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.keda.cooldownPeriod }}
+  minReplicaCount: {{ .Values.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.keda.maxReplicaCount }}
+  {{- with .Values.keda.advanced }}
+  advanced:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
+        query: 'avg(vllm:gpu_cache_usage_perc{namespace="{{ .Release.Namespace }}"})'
+        threshold: {{ .Values.keda.triggers.vllmKVCacheUsageThreshold | quote }}
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
+        query: 'avg(vllm:num_requests_waiting{namespace="{{ .Release.Namespace }}"})'
+        threshold: {{ .Values.keda.triggers.vllmQueueWaitingThreshold | quote }}
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
+        query: 'avg(kvrouter_backend_kv_cache_usage{namespace="{{ .Release.Namespace }}"})'
+        threshold: {{ .Values.keda.triggers.routerKVCacheUsageThreshold | quote }}
+{{- end }}
