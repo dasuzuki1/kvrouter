@@ -230,6 +230,11 @@ func (r *Router) Replicas() []*Replica {
 	return out
 }
 
+// Strategy returns the configured routing strategy.
+func (r *Router) Strategy() Strategy {
+	return r.cfg.Strategy
+}
+
 // RecordPrefix records prefix chunk hashes as cached on replicaID.
 func (r *Router) RecordPrefix(replicaID string, hashes []uint64) {
 	r.store.Record(replicaID, hashes)

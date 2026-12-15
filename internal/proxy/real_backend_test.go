@@ -422,7 +422,7 @@ func (c *realCluster) post(path, body string, hdr map[string]string) (*http.Resp
 	return resp, raw
 }
 
-func chatBody(system, user string, stream bool) string {
+func realBackendChatBody(system, user string, stream bool) string {
 	return fmt.Sprintf(`{"model":"local","stream":%t,"stream_options":{"include_usage":true},"max_tokens":16,"temperature":0,"cache_prompt":true,"messages":[{"role":"system","content":%q},{"role":"user","content":%q}]}`,
 		stream, system, user)
 }
@@ -508,7 +508,7 @@ func TestRealBackendLlamaServerSSEPassthrough(t *testing.T) {
 			b.gate = make(chan struct{})
 			c := newRealCluster(t, []*realBackend{b}, metrics.LlamaCppAdapter{})
 
-			reqBody := chatBody("You are a terse assistant.", "Say hello.", true)
+			reqBody := realBackendChatBody("You are a terse assistant.", "Say hello.", true)
 			req, _ := http.NewRequest(http.MethodPost, c.proxySrv.URL+"/v1/chat/completions", strings.NewReader(reqBody))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer sk-local-test")
@@ -631,7 +631,7 @@ func TestRealBackendLlamaServerCompletionsAndNonStream(t *testing.T) {
 	})
 
 	t.Run("chat-json", func(t *testing.T) {
-		resp, raw := c.post("/v1/chat/completions", chatBody("sys", "hi", false), nil)
+		resp, raw := c.post("/v1/chat/completions", realBackendChatBody("sys", "hi", false), nil)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status %d", resp.StatusCode)
 		}
@@ -756,7 +756,7 @@ func TestRealBackendScrapedKVPressureSteersRouting(t *testing.T) {
 
 	for i := 0; i < 8; i++ {
 		sys := fmt.Sprintf("Distinct system prompt number %d. %s", i, strings.Repeat("filler text ", 40))
-		resp, _ := c.post("/v1/chat/completions", chatBody(sys, "hi", false), nil)
+		resp, _ := c.post("/v1/chat/completions", realBackendChatBody(sys, "hi", false), nil)
 		if got := resp.Header.Get("X-KVRouter-Replica"); got != "llama-1" {
 			t.Fatalf("request %d routed to %q, want llama-1 (llama-0 at KV 0.95)", i, got)
 		}
@@ -800,7 +800,7 @@ func TestRealBackendPrefixAffinity(t *testing.T) {
 			cachedTurns := 0
 			for turn := 0; turn < turns; turn++ {
 				for i, sys := range systems {
-					resp, raw := c.post("/v1/chat/completions", chatBody(sys, fmt.Sprintf("turn %d question", turn), true), nil)
+					resp, raw := c.post("/v1/chat/completions", realBackendChatBody(sys, fmt.Sprintf("turn %d question", turn), true), nil)
 					if resp.StatusCode != http.StatusOK {
 						t.Fatalf("status %d", resp.StatusCode)
 					}

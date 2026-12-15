@@ -240,6 +240,7 @@ type ScrapeTarget struct {
 
 // Scraper periodically scrapes Prometheus metrics from backend replicas.
 type Scraper struct {
+	mu       sync.RWMutex
 	Targets  []ScrapeTarget
 	Adapter  MetricsAdapter
 	Interval time.Duration
@@ -247,6 +248,14 @@ type Scraper struct {
 	Client   *http.Client
 	Clock    clock.Clock
 	OnUpdate func(id string, tel ReplicaTelemetry)
+}
+
+// SetTargets replaces the scraper's target list in a thread-safe manner.
+func (s *Scraper) SetTargets(targets []ScrapeTarget) {
+	copied := append([]ScrapeTarget(nil), targets...)
+	s.mu.Lock()
+	s.Targets = copied
+	s.mu.Unlock()
 }
 
 // NewScraper constructs a Scraper with sensible defaults for omitted fields.
@@ -330,8 +339,12 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) {
 }
 
 func (s *Scraper) scrapeAll(ctx context.Context, client *http.Client) {
+	s.mu.RLock()
+	targets := append([]ScrapeTarget(nil), s.Targets...)
+	s.mu.RUnlock()
+
 	var wg sync.WaitGroup
-	for _, target := range s.Targets {
+	for _, target := range targets {
 		if ctx.Err() != nil {
 			break
 		}

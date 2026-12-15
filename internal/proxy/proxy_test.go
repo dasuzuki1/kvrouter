@@ -129,13 +129,13 @@ func newTestCluster(t *testing.T, replicaCfgs []mockvllm.Config, rCfg router.Con
 	rt := router.New(rCfg, store, m)
 
 	c := &testCluster{
-		t:      t,
-		dialer: dialer,
-		reg:    reg,
+		t:       t,
+		dialer:  dialer,
+		reg:     reg,
 		metrics: m,
-		ext:    ext,
-		store:  store,
-		rt:     rt,
+		ext:     ext,
+		store:   store,
+		rt:      rt,
 	}
 
 	for i, rc := range replicaCfgs {

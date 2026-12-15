@@ -1,6 +1,7 @@
-.PHONY: all build test vet race bench bench-e2e lint clean
+.PHONY: all build test vet race bench bench-e2e fuzz demo-llama demo-llama-down lint clean
 
 BIN_DIR := bin
+FUZZTIME ?= 10s
 
 all: vet race build
 
@@ -24,6 +25,16 @@ bench:
 
 bench-e2e:
 	go run ./cmd/bench -scenario=all
+
+fuzz:
+	go test -fuzz=FuzzExtract -fuzztime=$(FUZZTIME) ./internal/prefix
+	go test -fuzz=FuzzMetricsParse -fuzztime=$(FUZZTIME) ./internal/metrics
+
+demo-llama:
+	./scripts/demo_llama.sh up
+
+demo-llama-down:
+	./scripts/demo_llama.sh down
 
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then \

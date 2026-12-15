@@ -15,6 +15,7 @@ import (
 	"github.com/dasuzuki1/kvrouter/internal/metrics"
 	"github.com/dasuzuki1/kvrouter/internal/prefix"
 	"github.com/dasuzuki1/kvrouter/internal/router"
+	"github.com/dasuzuki1/kvrouter/internal/ui"
 )
 
 const (
@@ -137,6 +138,12 @@ func NewServer(
 			http.NotFound(w, nil)
 		})
 	}
+
+	strategy := ""
+	if r != nil {
+		strategy = string(r.Strategy())
+	}
+	ui.NewHandler(r, m, reg, strategy).Register(s.mux)
 
 	return s
 }

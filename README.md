@@ -13,6 +13,9 @@ Standard L7 load balancers (round-robin, least-connections, Kubernetes `Service`
 - **Multi-signal composite scorer** combining longest matched prefix ratio, optimistic local in-flight count fused with scraped backend queue depth (`eff_load = max(running + waiting, local_inflight)`), and KV-cache pressure (`vllm:gpu_cache_usage_perc` / `llamacpp:kv_cache_usage_ratio`).
 - **Hard admission guardrails + deterministic ring spillover**: when a warm replica exceeds `kv_cache_usage >= 0.90` or `eff_load > ceil(1.25 * avg_load)`, excess traffic spills deterministically to the **next replica on the consistent hash ring**, creating a second warm copy instead of thrashing all `N` replicas.
 - **Zero-copy OpenAI SSE streaming proxy**: `DisableCompression: true`, `sync.Pool`-backed 4 KiB buffers, immediate `http.Flusher` flush on every `\n\n` SSE frame, context cancellation propagation (aborts upstream decode on client disconnect), and transparent pre-first-byte retry on `503` / connection-refused.
+- **Embedded live observability Web UI (`GET /ui` & `GET /api/stats`)**: Zero-dependency HTML/JS dashboard embedded via `//go:embed` showing per-replica KV-cache usage, queue depth, in-flight SSE streams, prefix hit rates, TTFT P50/P95/P99 latency, and routing decision breakdowns in real time.
+- **Zero-dependency Kubernetes `EndpointSlice` discovery (`internal/discovery`)**: Watches `discovery.k8s.io/v1` `EndpointSlices` directly over stdlib HTTPS (with projected ServiceAccount token rotation, 410 relist recovery, and exponential backoff), gracefully draining terminating/not-ready pods out of the hash ring and `PrefixStore` without dropping in-flight SSE streams.
+- **Real local model support (`llama-server` & `ollama`)**: Validated end-to-end against real OpenAI-compatible `llama.cpp` (`llama-server`) and `ollama` backends with automated local multi-replica demo (`scripts/demo_llama.sh`) and real-model benchmark harness (`scripts/bench_real.sh`).
 - **KV-cache pressure autoscaling**: Kubernetes Helm chart with Prometheus `ServiceMonitor` and KEDA `ScaledObject` scaling inference pods on `vllm:gpu_cache_usage_perc` and `vllm:num_requests_waiting` (with fast scale-up and 300s anti-thrashing scale-down) rather than CPU utilization.
 
 ---
@@ -82,14 +85,16 @@ Combined hot-path routing overhead: **~15.2 µs** (13× below the 200 µs P99 ta
 
 ## Quickstart
 
-### 1. Run Tests, Race Detector, Linter & End-to-End Benchmarks
+### 1. Run Tests, Race Detector, Linter, Fuzzers & End-to-End Benchmarks
 ```bash
 make vet
 make lint
 make race
+make fuzz          # Go native fuzzing: FuzzExtract & FuzzMetricsParse
 make bench
 make bench-e2e
 ```
+Chaos & goroutine-leak tests (`internal/proxy/chaos_test.go`) run as part of `make race`, verifying mid-SSE replica crashes, hung upstream header timeouts, flapping health/drain transitions, and KV-cache saturation bursts with zero goroutine leaks.
 
 ### 2. Run Locally Against 4 Mock vLLM Replicas
 ```bash
@@ -109,12 +114,35 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen2.5-7b","stream":true,"messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Hello!"}]}'
 
-# Inspect Prometheus metrics
+# Open the embedded live observability dashboard
+open http://127.0.0.1:8080/ui
+# Or query the JSON stats / Prometheus metrics directly
+curl -s http://127.0.0.1:8080/api/stats
 curl -s http://127.0.0.1:8080/metrics | grep kvrouter_
 ```
 
-### 3. Deploy on Kubernetes with Helm + KEDA
+### 3. Run Locally Against Real Models (`llama-server` or `ollama`)
 ```bash
+# Multi-replica llama-server + kvrouter demo (requires llama-server & a local GGUF model)
+MODEL=/path/to/model.gguf make demo-llama
+make demo-llama-down
+
+# Benchmark kvrouter across strategies against live llama-server or ollama backends
+./scripts/bench_real.sh --help
+```
+
+### 4. Deploy on Kubernetes with Dynamic `EndpointSlice` Discovery + KEDA
+```bash
+# Run in-cluster with zero-dep EndpointSlice watch & graceful SSE draining:
+./bin/kvrouter \
+  -listen :8080 \
+  -discovery k8s \
+  -k8s-namespace inference \
+  -k8s-service vllm-headless \
+  -k8s-port 8000 \
+  -strategy prefix+load
+
+# Or deploy via Helm + KEDA:
 helm upgrade --install kvrouter ./deploy/helm/kvrouter \
   --namespace inference --create-namespace \
   --set router.backends="{http://vllm-0.vllm-headless:8000,http://vllm-1.vllm-headless:8000}" \
@@ -134,11 +162,18 @@ See [deploy/helm/README.md](deploy/helm/README.md) and [SPEC.md](SPEC.md) for fu
 │   └── mockvllm/       # Multi-replica LRU KV-cache + SSE vLLM simulator
 ├── internal/
 │   ├── clock/          # Injected Clock / FakeClock for deterministic TTL & scraper tests
-│   ├── metrics/        # Zero-dep Prometheus registry + vLLM / llama.cpp /metrics scraper
+│   ├── discovery/      # Static & zero-dep Kubernetes EndpointSlice watch + graceful SSE drain
+│   ├── metrics/        # Zero-dep Prometheus registry + vLLM / llama.cpp scraper + FuzzMetricsParse
 │   ├── mockvllm/       # Finite-capacity LRU KV-block cache & HTTP/SSE replica simulator
-│   ├── prefix/         # Pure-Go xxHash64, canonical extractor, 64-shard LRU/TTL PrefixStore
-│   ├── proxy/          # Zero-copy SSE streaming reverse proxy with pre-first-byte retry
-│   └── router/         # Consistent hash ring, telemetry fusion, bounded-load composite scorer
+│   ├── prefix/         # Pure-Go xxHash64, canonical extractor, 64-shard LRU/TTL store + FuzzExtract
+│   ├── proxy/          # Zero-copy SSE streaming proxy, real-backend tests, chaos & leak tests
+│   ├── router/         # Consistent hash ring, telemetry fusion, bounded-load composite scorer
+│   └── ui/             # Embedded live observability Web UI (GET /ui) & JSON feed (GET /api/stats)
+├── scripts/
+│   ├── bench_real.sh   # Real-model (llama-server / ollama) strategy comparison benchmark
+│   ├── bench_client.py # Stdlib-only streaming OpenAI benchmark client
+│   ├── demo_llama.sh   # Local multi-replica llama-server + kvrouter demo script
+│   └── ollama_shim.py  # Lightweight Prometheus /metrics shim for bare ollama backends
 ├── deploy/helm/kvrouter/  # Helm chart (Deployment, Service, ServiceMonitor, KEDA ScaledObject)
 ├── Makefile
 └── SPEC.md
