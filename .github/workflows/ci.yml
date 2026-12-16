@@ -101,6 +101,24 @@ jobs:
       - name: Render Helm chart templates
         run: helm template kvrouter deploy/helm/kvrouter > /dev/null
 
+  formal-z3:
+    name: Formal Verification (Z3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install z3-solver
+        run: python3 -m pip install --upgrade pip z3-solver
+
+      - name: Run formal Z3 verification
+        run: python3 scripts/verify_formal.py --require-z3
+
   secret-scan:
     name: Secret & Hygiene Scan
     runs-on: ubuntu-latest
