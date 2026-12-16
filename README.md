@@ -12,10 +12,10 @@ Standard L7 load balancers (round-robin, least-connections, Kubernetes `Service`
 - **64-way sharded LRU/TTL prefix index** over chained 64-bit xxHash64 block hashes (`256B` chunks, zero-alloc hashing, strict memory cap).
 - **Multi-signal composite scorer** combining longest matched prefix ratio, optimistic local in-flight count fused with scraped backend queue depth (`eff_load = max(running + waiting, local_inflight)`), and KV-cache pressure (`vllm:gpu_cache_usage_perc` / `llamacpp:kv_cache_usage_ratio`).
 - **Hard admission guardrails + deterministic ring spillover**: when a warm replica exceeds `kv_cache_usage >= 0.90` or `eff_load > ceil(1.25 * avg_load)`, excess traffic spills deterministically to the **next replica on the consistent hash ring**, creating a second warm copy instead of thrashing all `N` replicas.
-- **Zero-copy OpenAI SSE streaming proxy**: `DisableCompression: true`, `sync.Pool`-backed 4 KiB buffers, immediate `http.Flusher` flush on every `\n\n` SSE frame, context cancellation propagation (aborts upstream decode on client disconnect), and transparent pre-first-byte retry on `503` / connection-refused.
+- **Pooled-buffer OpenAI SSE streaming proxy**: `DisableCompression: true`, `sync.Pool`-backed 4 KiB buffers, immediate `http.Flusher` flush on every `\n\n` SSE frame, context cancellation propagation (aborts upstream decode on client disconnect), and transparent pre-first-byte retry on `503` / connection-refused.
 - **Embedded live observability Web UI (`GET /ui` & `GET /api/stats`)**: Zero-dependency HTML/JS dashboard embedded via `//go:embed` showing per-replica KV-cache usage, queue depth, in-flight SSE streams, prefix hit rates, TTFT P50/P95/P99 latency, and routing decision breakdowns in real time.
 - **Zero-dependency Kubernetes `EndpointSlice` discovery (`internal/discovery`)**: Watches `discovery.k8s.io/v1` `EndpointSlices` directly over stdlib HTTPS (with projected ServiceAccount token rotation, 410 relist recovery, and exponential backoff), gracefully draining terminating/not-ready pods out of the hash ring and `PrefixStore` without dropping in-flight SSE streams.
-- **Real local model support (`llama-server` & `ollama`)**: Validated end-to-end against real OpenAI-compatible `llama.cpp` (`llama-server`) and `ollama` backends with automated local multi-replica demo (`scripts/demo_llama.sh`) and real-model benchmark harness (`scripts/bench_real.sh`).
+- **Real local & GPU model support (`vLLM`, `llama-server`, `ollama`)**: Validated end-to-end against live `vLLM` (NVIDIA T4 GPU) as well as OpenAI-compatible `llama.cpp` (`llama-server`) and `ollama` backends (`scripts/demo_llama.sh`, `scripts/bench_real.sh`).
 - **KV-cache pressure autoscaling**: Kubernetes Helm chart with Prometheus `ServiceMonitor` and KEDA `ScaledObject` scaling inference pods on `vllm:gpu_cache_usage_perc` and `vllm:num_requests_waiting` (with fast scale-up and 300s anti-thrashing scale-down) rather than CPU utilization.
 
 ---
@@ -42,9 +42,25 @@ flowchart LR
 
 ## Benchmarks
 
-All results below are reproducible offline in ~6.5 seconds via `make bench-e2e` (`go run ./cmd/bench -scenario=all`) on 4 finite-KV-cache `mockvllm` replicas streaming real OpenAI SSE responses through `kvrouter`.
+### Real-Hardware Benchmark — 2× `vLLM` on 1× NVIDIA T4 (Colab)
+Two live `vLLM` replicas (`Qwen/Qwen2.5-0.5B-Instruct`, `--enable-prefix-caching`, `--gpu-memory-utilization 0.42`, `--max-model-len 4096`) sharing one NVIDIA T4 (16 GB VRAM), warmed up prior to timing, with a unique prefix namespace per policy (8 shared ~2.4k-token system prompts, Zipf-like skew), `192` streaming requests per policy (`768` total) at concurrency `12`, `-bounded-load 1.8` (single run):
 
-### Scenario A — Shared-Prefix Multi-Turn / RAG
+| Policy | vLLM KV Hit % | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | Errors | Spillovers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `least-connections` | 93.3% | 191.4ms | 645.7ms | 1102.0ms | 16.1 | 0 | 0 |
+| `round-robin` | 92.7% | **161.5ms** | 651.3ms | 1373.9ms | 14.7 | 0 | 0 |
+| `prefix-only` | **96.4%** | 189.6ms | **365.6ms** | **467.8ms** | **16.6** | 0 | 0 |
+| `prefix+load` | 94.8% | 178.2ms | 387.8ms | 825.2ms | 16.0 | 0 | 1 |
+
+- Both prefix-aware policies cut real-GPU **P95 TTFT by 40–43%** (`645.7–651.3ms → 365.6–387.8ms`) and **P99 TTFT by 25–66%** (`1102–1374ms → 468–825ms`) across `768` live streaming requests with `0` errors.
+- Note: both replicas shared one physical T4 GPU (single run with `-bounded-load 1.8`), so aggregate throughput is bounded by single-GPU SM/HBM contention while TTFT reflects real `vLLM` prefix-cache reuse.
+
+---
+
+### Deterministic Multi-Replica Simulator (`make bench-e2e`)
+Reproducible offline in ~6.5 seconds via `make bench-e2e` (`go run ./cmd/bench -scenario=all`) on 4 finite-KV-cache `mockvllm` replicas streaming real OpenAI SSE responses through `kvrouter`.
+
+#### Scenario A — Shared-Prefix Multi-Turn / RAG
 Zipfian (`s = 1.2`) across 16 shared system prompts (~3–4 KiB each) + unique per-request user queries (`Replicas: 4 | Requests: 160 | Concurrency: 12 | Seed: 42`).
 
 | Policy | KV Hit Rate | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | Errors | Spillovers |
@@ -57,7 +73,7 @@ Zipfian (`s = 1.2`) across 16 shared system prompts (~3–4 KiB each) + unique p
 - **vs. `least-connections`:** **-47.7% P50 TTFT**, **-29.1% P95 TTFT**, **+20.8 pp KV hit rate**, **+34.6% throughput**.
 - **vs. `round-robin`:** **-34.7% P95 TTFT**, **+23.1 pp KV hit rate**, **+48.3% throughput**.
 
-### Scenario B — Hot-Prefix Burst / Saturation
+#### Scenario B — Hot-Prefix Burst / Saturation
 70% of concurrent traffic hitting 1 shared system prompt simultaneously at concurrency > single-replica capacity (`Replicas: 4 | Requests: 120 | Concurrency: 16 | Seed: 42`).
 
 | Policy | KV Hit Rate | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | Errors | Spillovers |
@@ -148,7 +164,7 @@ helm upgrade --install kvrouter ./deploy/helm/kvrouter \
   --set router.backends="{http://vllm-0.vllm-headless:8000,http://vllm-1.vllm-headless:8000}" \
   --set keda.enabled=true
 ```
-See [deploy/helm/README.md](deploy/helm/README.md) and [SPEC.md](SPEC.md) for full configuration and design details.
+See [deploy/helm/README.md](deploy/helm/README.md) for full Helm and KEDA configuration details.
 
 ---
 
@@ -175,6 +191,5 @@ See [deploy/helm/README.md](deploy/helm/README.md) and [SPEC.md](SPEC.md) for fu
 │   ├── demo_llama.sh   # Local multi-replica llama-server + kvrouter demo script
 │   └── ollama_shim.py  # Lightweight Prometheus /metrics shim for bare ollama backends
 ├── deploy/helm/kvrouter/  # Helm chart (Deployment, Service, ServiceMonitor, KEDA ScaledObject)
-├── Makefile
-└── SPEC.md
+└── Makefile
 ```
