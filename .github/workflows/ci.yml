@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-quality:
+    name: Go Quality (fmt, vet, lint, race tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.7
+          args: --config=.golangci.yml
+
+      - name: Run race-enabled unit and integration tests
+        run: go test -race -count=1 ./...
+
+  fuzz-and-bench:
+    name: Fuzz & E2E Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run fuzz tests
+        run: make fuzz FUZZTIME=5s
+
+      - name: Run E2E benchmark and verify zero errors on prefix+load
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(make bench-e2e | tee /dev/stderr)"
+          count="$(printf '%s\n' "$out" | awk -F'|' '
+            $2 ~ /^[[:space:]]*prefix\+load[[:space:]]*$/ {
+              gsub(/[[:space:]]/, "", $8)
+              count++
+              if ($8 != "0") {
+                printf "ERROR: prefix+load reported %s errors: %s\n", $8, $0 > "/dev/stderr"
+                exit 1
+              }
+            }
+            END { print count + 0 }
+          ')"
+          if [ "$count" -lt 2 ]; then
+            echo "ERROR: expected at least 2 prefix+load benchmark rows (Scenario A & B), got $count" >&2
+            exit 1
+          fi
+
+  helm-lint:
+    name: Helm Chart Lint & Template
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm chart
+        run: helm lint deploy/helm/kvrouter
+
+      - name: Render Helm chart templates
+        run: helm template kvrouter deploy/helm/kvrouter > /dev/null
+
+  secret-scan:
+    name: Secret & Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run local secret & personal-path check
+        run: ./scripts/pre-commit-secrets.sh --all

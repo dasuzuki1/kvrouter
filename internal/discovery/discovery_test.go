@@ -114,7 +114,7 @@ func TestStaticDiscoverySync(t *testing.T) {
 		t.Fatalf("targets = %+v", got)
 	}
 
-	// Run syncs once and blocks until cancelled.
+	// Run syncs once and blocks until canceled.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- sd.Run(ctx) }()

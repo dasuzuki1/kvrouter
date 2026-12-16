@@ -1,4 +1,4 @@
-.PHONY: all build test vet race bench bench-e2e fuzz demo-llama demo-llama-down lint clean
+.PHONY: all build test vet race bench bench-e2e fuzz demo-llama demo-llama-down lint install-hooks clean
 
 BIN_DIR := bin
 FUZZTIME ?= 10s
@@ -42,6 +42,16 @@ lint:
 	else \
 		echo "golangci-lint not found; falling back to go vet"; \
 		go vet ./...; \
+	fi
+
+install-hooks:
+	@if command -v pre-commit >/dev/null 2>&1; then \
+		pre-commit install; \
+	else \
+		mkdir -p .git/hooks; \
+		cp scripts/pre-commit-secrets.sh .git/hooks/pre-commit; \
+		chmod +x .git/hooks/pre-commit; \
+		echo "Installed fallback pre-commit secret hook to .git/hooks/pre-commit"; \
 	fi
 
 clean:

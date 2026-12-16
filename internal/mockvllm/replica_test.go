@@ -17,6 +17,23 @@ import (
 	"github.com/dasuzuki1/kvrouter/internal/clock"
 )
 
+func testHTTPGet(client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+func testHTTPPost(client *http.Client, url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	return client.Do(req)
+}
+
 // pipeListener is an in-memory net.Listener backed by net.Pipe so HTTP
 // streaming and cancellation tests work reliably without OS loopback sockets.
 type pipeListener struct {
@@ -176,7 +193,7 @@ func TestTTFTFasterOnCacheHitThanMiss(t *testing.T) {
 	measureTTFT := func() time.Duration {
 		payload, _ := json.Marshal(body)
 		start := time.Now()
-		resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
+		resp, err := testHTTPPost(client, srv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
 		if err != nil {
 			t.Fatalf("post failed: %v", err)
 		}
@@ -224,7 +241,7 @@ func TestStreamingSSEAndNonStreamingJSON(t *testing.T) {
 
 	// 1. Streaming chat completion.
 	streamReq := `{"model":"gpt-mock","stream":true,"max_tokens":3,"messages":[{"role":"user","content":"hi"}]}`
-	resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(streamReq))
+	resp, err := testHTTPPost(client, srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(streamReq))
 	if err != nil {
 		t.Fatalf("stream post failed: %v", err)
 	}
@@ -279,7 +296,7 @@ func TestStreamingSSEAndNonStreamingJSON(t *testing.T) {
 
 	// 2. Non-streaming chat completion.
 	jsonReq := `{"model":"gpt-mock","stream":false,"max_tokens":4,"messages":[{"role":"user","content":"hello"}]}`
-	resp2, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(jsonReq))
+	resp2, err := testHTTPPost(client, srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(jsonReq))
 	if err != nil {
 		t.Fatalf("non-stream post failed: %v", err)
 	}
@@ -311,7 +328,7 @@ func TestStreamingSSEAndNonStreamingJSON(t *testing.T) {
 
 	// 3. Non-streaming /v1/completions.
 	compReq := `{"model":"gpt-mock","stream":false,"max_tokens":2,"prompt":"once upon a time"}`
-	resp3, err := client.Post(srv.URL+"/v1/completions", "application/json", strings.NewReader(compReq))
+	resp3, err := testHTTPPost(client, srv.URL+"/v1/completions", "application/json", strings.NewReader(compReq))
 	if err != nil {
 		t.Fatalf("completions post failed: %v", err)
 	}
@@ -404,7 +421,7 @@ func TestQueueDepthAndOverload503(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+			resp, err := testHTTPPost(client, srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
 			if err != nil {
 				t.Errorf("background post error: %v", err)
 				return
@@ -430,7 +447,7 @@ func TestQueueDepthAndOverload503(t *testing.T) {
 	}
 
 	// 3rd concurrent request must immediately receive 503 Service Unavailable.
-	resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(client, srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("overload post error: %v", err)
 	}
@@ -457,7 +474,7 @@ func TestMetricsAndHealthz(t *testing.T) {
 	srv, client := newTestServer(t, rep)
 
 	// Check /healthz.
-	hResp, err := client.Get(srv.URL + "/healthz")
+	hResp, err := testHTTPGet(client, srv.URL+"/healthz")
 	if err != nil {
 		t.Fatalf("healthz failed: %v", err)
 	}
@@ -475,7 +492,7 @@ func TestMetricsAndHealthz(t *testing.T) {
 
 	// Send one request to populate KV cache metrics.
 	reqBody := `{"model":"m","stream":false,"max_tokens":1,"prompt":"0123456789abcdef0123456789abcdef"}`
-	resp, err := client.Post(srv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(client, srv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("post failed: %v", err)
 	}
@@ -483,7 +500,7 @@ func TestMetricsAndHealthz(t *testing.T) {
 	resp.Body.Close()
 
 	// Check /metrics.
-	mResp, err := client.Get(srv.URL + "/metrics")
+	mResp, err := testHTTPGet(client, srv.URL+"/metrics")
 	if err != nil {
 		t.Fatalf("metrics failed: %v", err)
 	}
@@ -538,7 +555,7 @@ func TestConcurrentRaceStress(t *testing.T) {
 				"max_tokens": 2,
 				"prompt":     strings.Repeat("shared-prefix-", 3) + string(rune('a'+(idx%4))),
 			})
-			resp, err := client.Post(srv.URL+"/v1/completions", "application/json", bytes.NewReader(payload))
+			resp, err := testHTTPPost(client, srv.URL+"/v1/completions", "application/json", bytes.NewReader(payload))
 			if err != nil {
 				t.Errorf("concurrent post error: %v", err)
 				return
@@ -547,7 +564,7 @@ func TestConcurrentRaceStress(t *testing.T) {
 			resp.Body.Close()
 
 			// Concurrently scrape /metrics.
-			mResp, err := client.Get(srv.URL + "/metrics")
+			mResp, err := testHTTPGet(client, srv.URL+"/metrics")
 			if err != nil {
 				t.Errorf("concurrent metrics error: %v", err)
 				return

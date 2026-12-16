@@ -126,7 +126,8 @@ func (e *Extractor) Extract(body []byte) (RequestMeta, error) {
 	var buf bytes.Buffer
 	buf.Grow(len(body))
 
-	if len(req.Messages) > 0 {
+	switch {
+	case len(req.Messages) > 0:
 		for _, msg := range req.Messages {
 			buf.WriteString(msg.Role)
 			buf.WriteByte(0x00)
@@ -138,14 +139,14 @@ func (e *Extractor) Extract(body []byte) (RequestMeta, error) {
 		if err := writeCanonicalTools(&buf, req.Tools); err != nil {
 			return RequestMeta{}, err
 		}
-	} else if !isJSONEmptyOrNull(req.Prompt) {
+	case !isJSONEmptyOrNull(req.Prompt):
 		if err := writeCanonicalPrompt(&buf, req.Prompt); err != nil {
 			return RequestMeta{}, err
 		}
 		if err := writeCanonicalTools(&buf, req.Tools); err != nil {
 			return RequestMeta{}, err
 		}
-	} else if !isJSONEmptyOrNull(req.Tools) {
+	case !isJSONEmptyOrNull(req.Tools):
 		if err := writeCanonicalTools(&buf, req.Tools); err != nil {
 			return RequestMeta{}, err
 		}

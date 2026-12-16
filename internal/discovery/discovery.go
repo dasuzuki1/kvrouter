@@ -34,7 +34,7 @@ type BackendEndpoint struct {
 // Active reports whether the endpoint should receive new traffic.
 func (e BackendEndpoint) Active() bool { return e.Ready && !e.Terminating }
 
-// Discovery is a source of backend topology. Run blocks until ctx is cancelled
+// Discovery is a source of backend topology. Run blocks until ctx is canceled
 // (returning nil) or an unrecoverable error occurs.
 type Discovery interface {
 	Run(ctx context.Context) error

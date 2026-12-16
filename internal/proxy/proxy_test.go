@@ -22,6 +22,23 @@ import (
 	"github.com/dasuzuki1/kvrouter/internal/router"
 )
 
+func testHTTPGet(client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+func testHTTPPost(client *http.Client, url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	return client.Do(req)
+}
+
 // pipeListener is an in-memory net.Listener backed by net.Pipe so real HTTP/1.1
 // streaming, keep-alive, and cancellation tests run without OS socket bindings.
 type pipeListener struct {
@@ -197,7 +214,7 @@ func newTestCluster(t *testing.T, replicaCfgs []mockvllm.Config, rCfg router.Con
 
 func (c *testCluster) getMetricsText(t *testing.T) string {
 	t.Helper()
-	resp, err := c.client.Get(c.proxySrv.URL + "/metrics")
+	resp, err := testHTTPGet(c.client, c.proxySrv.URL+"/metrics")
 	if err != nil {
 		t.Fatalf("GET /metrics failed: %v", err)
 	}
@@ -225,7 +242,7 @@ func TestEndToEndSSEStreaming(t *testing.T) {
 	}, router.DefaultConfig(), DefaultConfig())
 
 	reqBody := `{"model":"llama-3","stream":true,"max_tokens":4,"messages":[{"role":"user","content":"stream hello world"}]}`
-	resp, err := c.client.Post(c.proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("POST /v1/chat/completions failed: %v", err)
 	}
@@ -289,7 +306,7 @@ func TestEndToEndNonStreamingCompletions(t *testing.T) {
 	}, router.DefaultConfig(), DefaultConfig())
 
 	reqBody := `{"model":"llama-3","stream":false,"max_tokens":3,"prompt":"once upon a time in a galaxy far away"}`
-	resp, err := c.client.Post(c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("POST /v1/completions failed: %v", err)
 	}
@@ -360,7 +377,7 @@ func TestPrefixAffinityConvergenceAcross3Replicas(t *testing.T) {
 				{"role": "user", "content": fmt.Sprintf("user question number %d", i)},
 			},
 		})
-		resp, err := c.client.Post(c.proxySrv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
+		resp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
 		if err != nil {
 			t.Fatalf("request %d failed: %v", i, err)
 		}
@@ -426,7 +443,7 @@ func TestRetryOn503BeforeFirstByte(t *testing.T) {
 		blockerWG.Add(1)
 		go func() {
 			defer blockerWG.Done()
-			resp, err := directClient.Post(c.replicaSrvs[0].URL+"/v1/completions", "application/json",
+			resp, err := testHTTPPost(directClient, c.replicaSrvs[0].URL+"/v1/completions", "application/json",
 				strings.NewReader(`{"model":"m","stream":false,"max_tokens":2,"prompt":"block-replica-0-slot-0123456789abcdef"}`))
 			if err == nil {
 				_, _ = io.Copy(io.Discard, resp.Body)
@@ -456,7 +473,7 @@ func TestRetryOn503BeforeFirstByte(t *testing.T) {
 	c.rt.RecordPrefix("replica-0", meta.Hashes)
 
 	// Send through proxy: replica-0 returns 503, proxy transparently retries on replica-1 and returns 200 OK.
-	resp, err := c.client.Post(c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("proxy POST failed: %v", err)
 	}
@@ -504,7 +521,7 @@ func TestRetryOnConnectionRefusedBeforeFirstByte(t *testing.T) {
 	}
 	c.rt.RecordPrefix("replica-0", meta.Hashes)
 
-	resp, err := c.client.Post(c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("proxy POST failed: %v", err)
 	}
@@ -598,7 +615,7 @@ func TestHealthzMetricsAndValidationErrors(t *testing.T) {
 	// Mark replica-1 unhealthy to verify healthz counts.
 	c.rt.Replicas()[1].SetHealthy(false)
 
-	hResp, err := c.client.Get(c.proxySrv.URL + "/healthz")
+	hResp, err := testHTTPGet(c.client, c.proxySrv.URL+"/healthz")
 	if err != nil {
 		t.Fatalf("GET /healthz failed: %v", err)
 	}
@@ -625,7 +642,7 @@ func TestHealthzMetricsAndValidationErrors(t *testing.T) {
 	}
 
 	// 405 Method Not Allowed on GET /v1/chat/completions.
-	gResp, err := c.client.Get(c.proxySrv.URL + "/v1/chat/completions")
+	gResp, err := testHTTPGet(c.client, c.proxySrv.URL+"/v1/chat/completions")
 	if err != nil {
 		t.Fatalf("GET /v1/chat/completions failed: %v", err)
 	}
@@ -635,7 +652,7 @@ func TestHealthzMetricsAndValidationErrors(t *testing.T) {
 	}
 
 	// 400 Bad Request on invalid JSON.
-	badResp, err := c.client.Post(c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader("{bad-json"))
+	badResp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader("{bad-json"))
 	if err != nil {
 		t.Fatalf("invalid JSON POST failed: %v", err)
 	}
@@ -646,7 +663,7 @@ func TestHealthzMetricsAndValidationErrors(t *testing.T) {
 
 	// 413 Request Entity Too Large when exceeding MaxBodyBytes (128).
 	bigBody := `{"prompt":"` + strings.Repeat("x", 256) + `"}`
-	bigResp, err := c.client.Post(c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(bigBody))
+	bigResp, err := testHTTPPost(c.client, c.proxySrv.URL+"/v1/completions", "application/json", strings.NewReader(bigBody))
 	if err != nil {
 		t.Fatalf("oversized POST failed: %v", err)
 	}
@@ -706,7 +723,7 @@ func TestHighConcurrencyRaceMixedStreamingAndNonStreaming(t *testing.T) {
 				}
 
 				payload, _ := json.Marshal(bodyMap)
-				resp, err := c.client.Post(c.proxySrv.URL+endpoint, "application/json", bytes.NewReader(payload))
+				resp, err := testHTTPPost(c.client, c.proxySrv.URL+endpoint, "application/json", bytes.NewReader(payload))
 				if err != nil {
 					t.Errorf("worker %d iter %d post error: %v", workerID, i, err)
 					return
@@ -719,11 +736,11 @@ func TestHighConcurrencyRaceMixedStreamingAndNonStreaming(t *testing.T) {
 			}
 
 			// Concurrently hit /healthz and /metrics under load.
-			if hResp, err := c.client.Get(c.proxySrv.URL + "/healthz"); err == nil {
+			if hResp, err := testHTTPGet(c.client, c.proxySrv.URL+"/healthz"); err == nil {
 				_, _ = io.Copy(io.Discard, hResp.Body)
 				hResp.Body.Close()
 			}
-			if mResp, err := c.client.Get(c.proxySrv.URL + "/metrics"); err == nil {
+			if mResp, err := testHTTPGet(c.client, c.proxySrv.URL+"/metrics"); err == nil {
 				_, _ = io.Copy(io.Discard, mResp.Body)
 				mResp.Body.Close()
 			}

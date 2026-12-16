@@ -400,9 +400,14 @@ func newRealCluster(t *testing.T, backends []*realBackend, adapter metrics.Metri
 	return c
 }
 
-func (c *realCluster) post(path, body string, hdr map[string]string) (*http.Response, []byte) {
+type testResponseMeta struct {
+	StatusCode int
+	Header     http.Header
+}
+
+func (c *realCluster) post(path, body string, hdr map[string]string) (testResponseMeta, []byte) {
 	c.t.Helper()
-	req, err := http.NewRequest(http.MethodPost, c.proxySrv.URL+path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, c.proxySrv.URL+path, strings.NewReader(body))
 	if err != nil {
 		c.t.Fatalf("new request: %v", err)
 	}
@@ -419,7 +424,7 @@ func (c *realCluster) post(path, body string, hdr map[string]string) (*http.Resp
 	if err != nil {
 		c.t.Fatalf("read %s body: %v", path, err)
 	}
-	return resp, raw
+	return testResponseMeta{StatusCode: resp.StatusCode, Header: resp.Header}, raw
 }
 
 func realBackendChatBody(system, user string, stream bool) string {
@@ -482,10 +487,10 @@ func summarizeSSE(t *testing.T, body []byte) sseSummary {
 	return s
 }
 
-func assertHopByHopStripped(t *testing.T, resp *http.Response) {
+func assertHopByHopStripped(t *testing.T, header http.Header) {
 	t.Helper()
 	for _, h := range []string{"Keep-Alive", "Connection", "Transfer-Encoding"} {
-		if v := resp.Header.Get(h); v != "" {
+		if v := header.Get(h); v != "" {
 			t.Errorf("hop-by-hop header %s=%q leaked through proxy", h, v)
 		}
 	}
@@ -509,7 +514,7 @@ func TestRealBackendLlamaServerSSEPassthrough(t *testing.T) {
 			c := newRealCluster(t, []*realBackend{b}, metrics.LlamaCppAdapter{})
 
 			reqBody := realBackendChatBody("You are a terse assistant.", "Say hello.", true)
-			req, _ := http.NewRequest(http.MethodPost, c.proxySrv.URL+"/v1/chat/completions", strings.NewReader(reqBody))
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, c.proxySrv.URL+"/v1/chat/completions", strings.NewReader(reqBody))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer sk-local-test")
 			resp, err := c.client.Do(req)
@@ -536,7 +541,7 @@ func TestRealBackendLlamaServerSSEPassthrough(t *testing.T) {
 			if resp.Header.Get("X-KVRouter-Strategy") == "" {
 				t.Error("missing X-KVRouter-Strategy")
 			}
-			assertHopByHopStripped(t, resp)
+			assertHopByHopStripped(t, resp.Header)
 
 			// Incremental delivery: read the first 3 frames while the backend is stalled.
 			br := bufio.NewReader(resp.Body)
@@ -673,7 +678,7 @@ func TestRealBackendOllamaSSEPassthrough(t *testing.T) {
 			if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
 				t.Errorf("Cache-Control = %q", got)
 			}
-			assertHopByHopStripped(t, resp)
+			assertHopByHopStripped(t, resp.Header)
 
 			if want := strings.Join(ollamaChatFrames(31), ""); string(raw) != want {
 				t.Fatalf("SSE body corrupted.\n got: %q\nwant: %q", raw, want)
@@ -767,7 +772,7 @@ func TestRealBackendScrapedKVPressureSteersRouting(t *testing.T) {
 }
 
 // TestRealBackendPrefixAffinity verifies each shared system prompt converges on one
-// replica across multi-turn traffic for both backend flavours, and that for
+// replica across multi-turn traffic for both backend flavors, and that for
 // llama-server the simulated prompt cache therefore reports `timings.cache_n > 0`.
 func TestRealBackendPrefixAffinity(t *testing.T) {
 	for _, kind := range []backendKind{kindLlamaServer, kindOllama} {
@@ -845,7 +850,11 @@ func TestRealBackendOllamaHasNoMetricsEndpoint(t *testing.T) {
 	b := newRealBackend(kindOllama, "ollama-0")
 	c := newRealCluster(t, []*realBackend{b}, metrics.AutoAdapter{})
 
-	resp, err := c.scrapeHC.Get("http://ollama-0.local:80/metrics")
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://ollama-0.local:80/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.scrapeHC.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

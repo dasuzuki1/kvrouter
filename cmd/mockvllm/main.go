@@ -18,6 +18,13 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Println(err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	replicas := flag.Int("replicas", 1, "number of mock vLLM replicas to start")
 	basePort := flag.Int("base-port", 8081, "starting TCP port for the first replica")
 	host := flag.String("host", "127.0.0.1", "bind host address")
@@ -31,7 +38,7 @@ func main() {
 	flag.Parse()
 
 	if *replicas <= 0 {
-		log.Fatalf("replicas must be >= 1, got %d", *replicas)
+		return fmt.Errorf("replicas must be >= 1, got %d", *replicas)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -59,9 +66,8 @@ func main() {
 
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			log.Printf("failed to listen on %s: %v", addr, err)
 			shutdownAll(servers)
-			os.Exit(1)
+			return fmt.Errorf("failed to listen on %s: %w", addr, err)
 		}
 
 		srv := &http.Server{
@@ -91,6 +97,7 @@ func main() {
 	shutdownAll(servers)
 	wg.Wait()
 	log.Printf("all mockvllm replicas stopped")
+	return nil
 }
 
 func shutdownAll(servers []*http.Server) {

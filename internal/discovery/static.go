@@ -76,7 +76,7 @@ func (s *StaticDiscovery) Sync() error {
 	return nil
 }
 
-// Run syncs once, then blocks until ctx is cancelled (returning nil). Callers
+// Run syncs once, then blocks until ctx is canceled (returning nil). Callers
 // that want a non-blocking one-shot should call Sync directly.
 func (s *StaticDiscovery) Run(ctx context.Context) error {
 	if err := s.Sync(); err != nil {

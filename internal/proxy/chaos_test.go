@@ -286,7 +286,11 @@ func TestChaosMidSSEReplicaCrash(t *testing.T) {
 	c.assertNoPanics()
 
 	// The proxy must remain fully functional for subsequent requests.
-	resp2, err := c.client.Get(c.proxySrv.URL + "/healthz")
+	req2, err := http.NewRequestWithContext(context.Background(), http.MethodGet, c.proxySrv.URL+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("new healthz request: %v", err)
+	}
+	resp2, err := c.client.Do(req2)
 	if err != nil {
 		t.Fatalf("healthz after crash: %v", err)
 	}

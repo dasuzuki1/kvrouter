@@ -240,7 +240,7 @@ type apiStatus struct {
 // fresh LIST is required.
 var errGone = errors.New("discovery: resourceVersion too old (410 Gone)")
 
-// Run lists then watches EndpointSlices until ctx is cancelled (returns nil).
+// Run lists then watches EndpointSlices until ctx is canceled (returns nil).
 // Transient failures reconnect with exponential backoff and jitter; 410 Gone
 // triggers a relist.
 func (d *K8sEndpointSliceDiscovery) Run(ctx context.Context) error {
@@ -250,7 +250,12 @@ func (d *K8sEndpointSliceDiscovery) Run(ctx context.Context) error {
 		listed  bool
 		failure int
 	)
-	for ctx.Err() == nil {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
 		var err error
 		if !listed {
 			rv, err = d.list(ctx)
@@ -268,8 +273,10 @@ func (d *K8sEndpointSliceDiscovery) Run(ctx context.Context) error {
 				listed = false
 			}
 		}
-		if ctx.Err() != nil {
-			break
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
 		}
 		if err == nil && progressed {
 			continue // clean server-side timeout after progress: resume immediately
@@ -279,11 +286,10 @@ func (d *K8sEndpointSliceDiscovery) Run(ctx context.Context) error {
 		}
 		delay := d.backoff(failure)
 		failure++
-		if d.cfg.Sleep(ctx, delay) != nil {
-			break
+		if sleepErr := d.cfg.Sleep(ctx, delay); sleepErr != nil {
+			return nil //nolint:nilerr // Run returns nil on context cancellation by contract.
 		}
 	}
-	return nil
 }
 
 // backoff returns min(max, min*2^n) with equal jitter in [d/2, d).

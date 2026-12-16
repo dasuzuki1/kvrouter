@@ -310,7 +310,7 @@ func (s *Scraper) httpClient() *http.Client {
 	return &http.Client{Timeout: s.timeout()}
 }
 
-// Run scrapes all targets immediately and then on every Interval until ctx is cancelled.
+// Run scrapes all targets immediately and then on every Interval until ctx is canceled.
 // It waits for all in-flight scrape goroutines to complete before returning.
 func (s *Scraper) Run(ctx context.Context) {
 	if ctx.Err() != nil {
@@ -353,7 +353,7 @@ func (s *Scraper) scrapeAll(ctx context.Context, client *http.Client) {
 			defer wg.Done()
 			tel, ok := s.scrapeTarget(ctx, client, t)
 			if !ok {
-				// Parent context was cancelled; skip callback.
+				// Parent context was canceled; skip callback.
 				return
 			}
 			if s.OnUpdate != nil {
