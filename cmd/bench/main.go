@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +36,10 @@ const (
 	scenarioSharedPrefix = "shared-prefix"
 	scenarioHotBurst     = "hot-burst"
 
+	sweepNone        = "none"
+	sweepConcurrency = "concurrency"
+	sweepThresholds  = "thresholds"
+
 	defaultReplicas              = 4
 	defaultSeed            int64 = 42
 	defaultScrapeInterval        = 25 * time.Millisecond
@@ -42,14 +48,26 @@ const (
 	defaultSharedPrefixC         = 12
 	defaultHotBurstReq           = 120
 	defaultHotBurstC             = 16
+	defaultSweepReq              = 80
 )
 
-var benchmarkPolicies = []router.Strategy{
-	router.StrategyRoundRobin,
-	router.StrategyLeastConn,
-	router.StrategyPrefixOnly,
-	router.StrategyPrefixLoad,
-}
+var (
+	benchmarkPolicies = []router.Strategy{
+		router.StrategyRoundRobin,
+		router.StrategyLeastConn,
+		router.StrategyPrefixOnly,
+		router.StrategyPrefixLoad,
+	}
+	concurrencySweepPolicies = []router.Strategy{
+		router.StrategyLeastConn,
+		router.StrategyPrefixOnly,
+		router.StrategyPrefixLoad,
+	}
+	defaultSweepConcurrencies = []int{4, 8, 12, 16, 24, 32}
+	defaultSweepSeeds         = []int64{1, 2, 3}
+	defaultSweepKVThresholds  = []float64{0.80, 0.90, 0.95}
+	defaultSweepBoundedLoads  = []float64{1.25, 1.50, 1.80}
+)
 
 // pipeListener is an in-memory net.Listener backed by net.Pipe so real HTTP/1.1
 // streaming runs deterministically without OS socket bindings or port conflicts.
@@ -353,6 +371,7 @@ type benchCluster struct {
 	proxySrv     *http.Server
 	router       *router.Router
 	metrics      *metrics.RouterMetrics
+	registry     *metrics.Registry
 	client       *http.Client
 	proxyURL     string
 	stopScraper  context.CancelFunc
@@ -387,6 +406,7 @@ func startBenchCluster(
 	c := &benchCluster{
 		router:      rt,
 		metrics:     m,
+		registry:    reg,
 		scraperDone: make(chan struct{}),
 	}
 
@@ -535,14 +555,181 @@ func (c *benchCluster) Close() {
 }
 
 type policyResult struct {
-	Policy     router.Strategy
-	KVHitRate  float64
-	P50TTFT    time.Duration
-	P95TTFT    time.Duration
-	P99TTFT    time.Duration
-	Throughput float64
-	Errors     int
-	Spillovers int64
+	Policy             router.Strategy
+	KVHitRate          float64
+	PredictedKVHitRate float64
+	PredictionDeltaPP  float64
+	P50TTFT            time.Duration
+	P95TTFT            time.Duration
+	P99TTFT            time.Duration
+	Throughput         float64
+	Errors             int
+	Spillovers         int64
+}
+
+type policyResultJSON struct {
+	Policy             router.Strategy `json:"policy"`
+	KVHitRate          float64         `json:"kv_hit_rate"`
+	PredictedKVHitRate float64         `json:"predicted_kv_hit_rate"`
+	PredictionDeltaPP  float64         `json:"prediction_delta_pp"`
+	P50TTFTMS          float64         `json:"p50_ttft_ms"`
+	P95TTFTMS          float64         `json:"p95_ttft_ms"`
+	P99TTFTMS          float64         `json:"p99_ttft_ms"`
+	Throughput         float64         `json:"throughput_rps"`
+	Errors             int             `json:"errors"`
+	Spillovers         int64           `json:"spillovers"`
+}
+
+type scenarioReport struct {
+	Name        string             `json:"name"`
+	Title       string             `json:"title"`
+	NumRequests int                `json:"num_requests"`
+	Concurrency int                `json:"concurrency"`
+	Results     []policyResultJSON `json:"results"`
+}
+
+type concurrencySweepEntry struct {
+	Concurrency    int                `json:"concurrency"`
+	Policy         router.Strategy    `json:"policy"`
+	Seeds          []int64            `json:"seeds"`
+	P95TTFTMeanMS  float64            `json:"p95_ttft_mean_ms"`
+	P95TTFTMinMS   float64            `json:"p95_ttft_min_ms"`
+	P95TTFTMaxMS   float64            `json:"p95_ttft_max_ms"`
+	ErrorsMean     float64            `json:"errors_mean"`
+	SpilloversMean float64            `json:"spillovers_mean"`
+	KVHitRateMean  float64            `json:"kv_hit_rate_mean"`
+	Runs           []policyResultJSON `json:"runs"`
+}
+
+type thresholdSweepEntry struct {
+	KVThreshold float64          `json:"kv_threshold"`
+	BoundedLoad float64          `json:"bounded_load"`
+	Result      policyResultJSON `json:"result"`
+}
+
+type benchReport struct {
+	Timestamp        string                  `json:"timestamp"`
+	Mode             string                  `json:"mode"`
+	Replicas         int                     `json:"replicas"`
+	Seed             int64                   `json:"seed"`
+	Transport        string                  `json:"transport"`
+	KVThreshold      float64                 `json:"kv_threshold,omitempty"`
+	BoundedLoad      float64                 `json:"bounded_load,omitempty"`
+	Scenarios        []scenarioReport        `json:"scenarios,omitempty"`
+	ConcurrencySweep []concurrencySweepEntry `json:"concurrency_sweep,omitempty"`
+	ThresholdSweep   []thresholdSweepEntry   `json:"threshold_sweep,omitempty"`
+	ElapsedSeconds   float64                 `json:"elapsed_seconds"`
+}
+
+func durationMS(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
+}
+
+func toPolicyResultJSON(r policyResult) policyResultJSON {
+	return policyResultJSON{
+		Policy:             r.Policy,
+		KVHitRate:          r.KVHitRate,
+		PredictedKVHitRate: r.PredictedKVHitRate,
+		PredictionDeltaPP:  r.PredictionDeltaPP,
+		P50TTFTMS:          durationMS(r.P50TTFT),
+		P95TTFTMS:          durationMS(r.P95TTFT),
+		P99TTFTMS:          durationMS(r.P99TTFT),
+		Throughput:         r.Throughput,
+		Errors:             r.Errors,
+		Spillovers:         r.Spillovers,
+	}
+}
+
+func parseHistogramMean(promText, metricName string) (float64, bool) {
+	sumPrefix := metricName + "_sum "
+	countPrefix := metricName + "_count "
+	var (
+		sumVal   float64
+		countVal float64
+		gotSum   bool
+		gotCount bool
+	)
+	scanner := bufio.NewScanner(strings.NewReader(promText))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, sumPrefix) {
+			v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, sumPrefix)), 64)
+			if err == nil {
+				sumVal = v
+				gotSum = true
+			}
+		} else if strings.HasPrefix(line, countPrefix) {
+			v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, countPrefix)), 64)
+			if err == nil {
+				countVal = v
+				gotCount = true
+			}
+		}
+	}
+	if !gotSum || !gotCount || countVal <= 0 {
+		return 0, false
+	}
+	return sumVal / countVal, true
+}
+
+func registryHistogramMean(reg *metrics.Registry, metricName string) float64 {
+	if reg == nil {
+		return 0
+	}
+	var buf bytes.Buffer
+	if _, err := reg.WriteTo(&buf); err != nil {
+		return 0
+	}
+	mean, ok := parseHistogramMean(buf.String(), metricName)
+	if !ok {
+		return 0
+	}
+	return mean
+}
+
+func applyRouterOverrides(spec *scenarioSpec, kvThreshold, boundedLoad float64) {
+	if kvThreshold > 0 {
+		spec.RouterCfg.KVThreshold = kvThreshold
+		if kvThreshold > 0.05 {
+			spec.RouterCfg.KVDecayThreshold = kvThreshold - 0.05
+		} else {
+			spec.RouterCfg.KVDecayThreshold = kvThreshold
+		}
+	}
+	if boundedLoad > 0 {
+		spec.RouterCfg.BoundedLoadFactor = boundedLoad
+	}
+}
+
+func resolvePolicies(strategyFlag string, defaults []router.Strategy) ([]router.Strategy, error) {
+	if strategyFlag == "" || strategyFlag == "all" {
+		return defaults, nil
+	}
+	s := router.Strategy(strategyFlag)
+	switch s {
+	case router.StrategyRoundRobin, router.StrategyLeastConn, router.StrategyPrefixOnly, router.StrategyPrefixLoad:
+		return []router.Strategy{s}, nil
+	default:
+		return nil, fmt.Errorf("unknown -strategy %q (want all, round-robin, least-connections, prefix-only, or prefix+load)", strategyFlag)
+	}
+}
+
+func writeJSONReport(path string, report benchReport) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create output dir %q: %w", dir, err)
+		}
+	}
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal report JSON: %w", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("write report %q: %w", path, err)
+	}
+	return nil
 }
 
 func runPolicy(
@@ -619,25 +806,35 @@ func runPolicy(
 		throughput = float64(len(ttfts)) / elapsed.Seconds()
 	}
 
+	predictedKVHitRate := 100.0 * registryHistogramMean(cluster.registry, "kvrouter_prefix_match_ratio")
+	predictionDeltaPP := predictedKVHitRate - kvHitRate
+
 	return policyResult{
-		Policy:     policy,
-		KVHitRate:  kvHitRate,
-		P50TTFT:    percentile(ttfts, 0.50),
-		P95TTFT:    percentile(ttfts, 0.95),
-		P99TTFT:    percentile(ttfts, 0.99),
-		Throughput: throughput,
-		Errors:     errCount,
-		Spillovers: int64(cluster.metrics.SpilloversTotal.Value()),
+		Policy:             policy,
+		KVHitRate:          kvHitRate,
+		PredictedKVHitRate: predictedKVHitRate,
+		PredictionDeltaPP:  predictionDeltaPP,
+		P50TTFT:            percentile(ttfts, 0.50),
+		P95TTFT:            percentile(ttfts, 0.95),
+		P99TTFT:            percentile(ttfts, 0.99),
+		Throughput:         throughput,
+		Errors:             errCount,
+		Spillovers:         int64(cluster.metrics.SpilloversTotal.Value()),
 	}, nil
 }
 
 func sendStreamingRequest(client *http.Client, url string, payload []byte) (time.Duration, error) {
 	start := time.Now()
-	resp, err := client.Post(url, "application/json", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -716,9 +913,61 @@ func formatMarkdownTable(results []policyResult) string {
 	return sb.String()
 }
 
-func runScenario(spec scenarioSpec, numReplicas int, transportMode string) ([]policyResult, error) {
-	results := make([]policyResult, 0, len(benchmarkPolicies))
-	for _, policy := range benchmarkPolicies {
+func formatPredictionAccuracy(results []policyResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	chosen := results[0]
+	for _, r := range results {
+		if r.Policy == router.StrategyPrefixLoad {
+			chosen = r
+			break
+		}
+	}
+	return fmt.Sprintf("Router KV prediction accuracy (%s): predicted %.1f%% vs actual %.1f%% (delta %+.1fpp)\n",
+		chosen.Policy, chosen.PredictedKVHitRate, chosen.KVHitRate, chosen.PredictionDeltaPP)
+}
+
+func formatConcurrencySweepTable(entries []concurrencySweepEntry) string {
+	var sb strings.Builder
+	sb.WriteString("| Concurrency | Policy | P95 TTFT Mean (Min–Max) | Errors (Mean) | Spillovers (Mean) |\n")
+	sb.WriteString("| ---: | --- | ---: | ---: | ---: |\n")
+	for _, e := range entries {
+		fmt.Fprintf(&sb, "| %d | %s | %.1fms (%.1f–%.1fms) | %.1f | %.1f |\n",
+			e.Concurrency,
+			e.Policy,
+			e.P95TTFTMeanMS,
+			e.P95TTFTMinMS,
+			e.P95TTFTMaxMS,
+			e.ErrorsMean,
+			e.SpilloversMean,
+		)
+	}
+	return sb.String()
+}
+
+func formatThresholdSweepTable(entries []thresholdSweepEntry) string {
+	var sb strings.Builder
+	sb.WriteString("| KV Threshold | Bounded Load | KV Hit Rate | P95 TTFT | P99 TTFT | Errors | Spillovers |\n")
+	sb.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, e := range entries {
+		r := e.Result
+		fmt.Fprintf(&sb, "| %.2f | %.2f | %.1f%% | %.1fms | %.1fms | %d | %d |\n",
+			e.KVThreshold,
+			e.BoundedLoad,
+			r.KVHitRate,
+			r.P95TTFTMS,
+			r.P99TTFTMS,
+			r.Errors,
+			r.Spillovers,
+		)
+	}
+	return sb.String()
+}
+
+func runScenarioPolicies(spec scenarioSpec, policies []router.Strategy, numReplicas int, transportMode string) ([]policyResult, error) {
+	results := make([]policyResult, 0, len(policies))
+	for _, policy := range policies {
 		res, err := runPolicy(spec, policy, numReplicas, transportMode)
 		if err != nil {
 			return nil, fmt.Errorf("scenario %s policy %s: %w", spec.Name, policy, err)
@@ -728,6 +977,127 @@ func runScenario(spec scenarioSpec, numReplicas int, transportMode string) ([]po
 	return results, nil
 }
 
+func runConcurrencySweep(
+	concurrencies []int,
+	seeds []int64,
+	policies []router.Strategy,
+	reqsPerRun int,
+	numReplicas int,
+	transportMode string,
+	kvThreshold float64,
+	boundedLoad float64,
+	modifySpec func(*scenarioSpec),
+) ([]concurrencySweepEntry, error) {
+	if reqsPerRun <= 0 {
+		reqsPerRun = defaultSweepReq
+	}
+	entries := make([]concurrencySweepEntry, 0, len(concurrencies)*len(policies))
+	for _, c := range concurrencies {
+		// Pre-build scenario specs per seed so every policy sees identical payloads.
+		seedSpecs := make([]scenarioSpec, len(seeds))
+		for i, seed := range seeds {
+			spec, err := makeHotBurstScenario(reqsPerRun, c, seed)
+			if err != nil {
+				return nil, fmt.Errorf("concurrency %d seed %d: %w", c, seed, err)
+			}
+			applyRouterOverrides(&spec, kvThreshold, boundedLoad)
+			if modifySpec != nil {
+				modifySpec(&spec)
+			}
+			seedSpecs[i] = spec
+		}
+
+		for _, policy := range policies {
+			runs := make([]policyResultJSON, 0, len(seeds))
+			var (
+				p95Sum       float64
+				p95Min       = math.Inf(1)
+				p95Max       = math.Inf(-1)
+				errSum       float64
+				spillSum     float64
+				kvHitRateSum float64
+			)
+			for i, spec := range seedSpecs {
+				res, err := runPolicy(spec, policy, numReplicas, transportMode)
+				if err != nil {
+					return nil, fmt.Errorf("sweep concurrency=%d seed=%d policy=%s: %w", c, seeds[i], policy, err)
+				}
+				jRes := toPolicyResultJSON(res)
+				runs = append(runs, jRes)
+				p95 := jRes.P95TTFTMS
+				p95Sum += p95
+				if p95 < p95Min {
+					p95Min = p95
+				}
+				if p95 > p95Max {
+					p95Max = p95
+				}
+				errSum += float64(res.Errors)
+				spillSum += float64(res.Spillovers)
+				kvHitRateSum += res.KVHitRate
+			}
+			n := float64(len(seeds))
+			seedsCopy := append([]int64(nil), seeds...)
+			entries = append(entries, concurrencySweepEntry{
+				Concurrency:    c,
+				Policy:         policy,
+				Seeds:          seedsCopy,
+				P95TTFTMeanMS:  p95Sum / n,
+				P95TTFTMinMS:   p95Min,
+				P95TTFTMaxMS:   p95Max,
+				ErrorsMean:     errSum / n,
+				SpilloversMean: spillSum / n,
+				KVHitRateMean:  kvHitRateSum / n,
+				Runs:           runs,
+			})
+		}
+	}
+	return entries, nil
+}
+
+func runThresholdSweep(
+	kvThresholds []float64,
+	boundedLoads []float64,
+	reqsPerRun int,
+	concurrency int,
+	seed int64,
+	numReplicas int,
+	transportMode string,
+	modifySpec func(*scenarioSpec),
+) ([]thresholdSweepEntry, error) {
+	if reqsPerRun <= 0 {
+		reqsPerRun = defaultHotBurstReq
+	}
+	if concurrency <= 0 {
+		concurrency = defaultHotBurstC
+	}
+	baseSpec, err := makeHotBurstScenario(reqsPerRun, concurrency, seed)
+	if err != nil {
+		return nil, err
+	}
+	if modifySpec != nil {
+		modifySpec(&baseSpec)
+	}
+
+	entries := make([]thresholdSweepEntry, 0, len(kvThresholds)*len(boundedLoads))
+	for _, kvT := range kvThresholds {
+		for _, bLoad := range boundedLoads {
+			spec := baseSpec
+			applyRouterOverrides(&spec, kvT, bLoad)
+			res, err := runPolicy(spec, router.StrategyPrefixLoad, numReplicas, transportMode)
+			if err != nil {
+				return nil, fmt.Errorf("threshold sweep kv=%.2f bounded=%.2f: %w", kvT, bLoad, err)
+			}
+			entries = append(entries, thresholdSweepEntry{
+				KVThreshold: kvT,
+				BoundedLoad: bLoad,
+				Result:      toPolicyResultJSON(res),
+			})
+		}
+	}
+	return entries, nil
+}
+
 func main() {
 	replicas := flag.Int("replicas", defaultReplicas, "number of mockvllm backend replicas")
 	seed := flag.Int64("seed", defaultSeed, "PRNG seed for reproducible workload generation")
@@ -735,56 +1105,180 @@ func main() {
 	transport := flag.String("transport", transportInMem, "HTTP transport: inmem (net.Pipe) or tcp (127.0.0.1:0)")
 	requests := flag.Int("requests", 0, "override request count per scenario (0 uses scenario defaults: 160 / 120)")
 	concurrency := flag.Int("concurrency", 0, "override worker concurrency per scenario (0 uses scenario defaults: 12 / 16)")
+	outPath := flag.String("out", "", "optional path to write structured JSON benchmark results")
+	strategy := flag.String("strategy", "all", "policy filter: all, round-robin, least-connections, prefix-only, or prefix+load")
+	kvThreshold := flag.Float64("kv-threshold", 0, "override router KVThreshold (0 uses scenario default)")
+	boundedLoad := flag.Float64("bounded-load", 0, "override router BoundedLoadFactor (0 uses scenario default)")
+	sweep := flag.String("sweep", sweepNone, "sweep mode: none, concurrency, or thresholds")
 	flag.Parse()
 
-	var specs []scenarioSpec
-	switch *scenario {
-	case scenarioAll:
-		sA, err := makeSharedPrefixScenario(*requests, *concurrency, *seed)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error building shared-prefix scenario: %v\n", err)
-			os.Exit(1)
-		}
-		sB, err := makeHotBurstScenario(*requests, *concurrency, *seed)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error building hot-burst scenario: %v\n", err)
-			os.Exit(1)
-		}
-		specs = append(specs, sA, sB)
-	case scenarioSharedPrefix:
-		sA, err := makeSharedPrefixScenario(*requests, *concurrency, *seed)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error building shared-prefix scenario: %v\n", err)
-			os.Exit(1)
-		}
-		specs = append(specs, sA)
-	case scenarioHotBurst:
-		sB, err := makeHotBurstScenario(*requests, *concurrency, *seed)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error building hot-burst scenario: %v\n", err)
-			os.Exit(1)
-		}
-		specs = append(specs, sB)
-	default:
-		fmt.Fprintf(os.Stderr, "unknown -scenario %q (want all, shared-prefix, or hot-burst)\n", *scenario)
+	if *kvThreshold < 0 {
+		fmt.Fprintf(os.Stderr, "-kv-threshold must be >= 0, got %v\n", *kvThreshold)
+		os.Exit(2)
+	}
+	if *boundedLoad < 0 {
+		fmt.Fprintf(os.Stderr, "-bounded-load must be >= 0, got %v\n", *boundedLoad)
 		os.Exit(2)
 	}
 
 	totalStart := time.Now()
-	for i, spec := range specs {
-		if i > 0 {
-			fmt.Println()
-		}
-		fmt.Printf("## %s\n\n", spec.Title)
-		fmt.Printf("Replicas: %d | Requests: %d | Concurrency: %d | Seed: %d | Transport: %s\n\n",
-			*replicas, spec.NumRequests, spec.Concurrency, *seed, *transport)
+	report := benchReport{
+		Timestamp:   totalStart.UTC().Format(time.RFC3339),
+		Replicas:    *replicas,
+		Seed:        *seed,
+		Transport:   *transport,
+		KVThreshold: *kvThreshold,
+		BoundedLoad: *boundedLoad,
+	}
 
-		results, err := runScenario(spec, *replicas, *transport)
+	switch *sweep {
+	case sweepNone:
+		report.Mode = "benchmark"
+		policies, err := resolvePolicies(*strategy, benchmarkPolicies)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(2)
+		}
+
+		var specs []scenarioSpec
+		switch *scenario {
+		case scenarioAll:
+			sA, err := makeSharedPrefixScenario(*requests, *concurrency, *seed)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error building shared-prefix scenario: %v\n", err)
+				os.Exit(1)
+			}
+			sB, err := makeHotBurstScenario(*requests, *concurrency, *seed)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error building hot-burst scenario: %v\n", err)
+				os.Exit(1)
+			}
+			specs = append(specs, sA, sB)
+		case scenarioSharedPrefix:
+			sA, err := makeSharedPrefixScenario(*requests, *concurrency, *seed)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error building shared-prefix scenario: %v\n", err)
+				os.Exit(1)
+			}
+			specs = append(specs, sA)
+		case scenarioHotBurst:
+			sB, err := makeHotBurstScenario(*requests, *concurrency, *seed)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error building hot-burst scenario: %v\n", err)
+				os.Exit(1)
+			}
+			specs = append(specs, sB)
+		default:
+			fmt.Fprintf(os.Stderr, "unknown -scenario %q (want all, shared-prefix, or hot-burst)\n", *scenario)
+			os.Exit(2)
+		}
+
+		for i, spec := range specs {
+			applyRouterOverrides(&spec, *kvThreshold, *boundedLoad)
+			if i > 0 {
+				fmt.Println()
+			}
+			fmt.Printf("## %s\n\n", spec.Title)
+			fmt.Printf("Replicas: %d | Requests: %d | Concurrency: %d | Seed: %d | Transport: %s\n\n",
+				*replicas, spec.NumRequests, spec.Concurrency, *seed, *transport)
+
+			results, err := runScenarioPolicies(spec, policies, *replicas, *transport)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Print(formatMarkdownTable(results))
+			fmt.Print(formatPredictionAccuracy(results))
+
+			jResults := make([]policyResultJSON, len(results))
+			for j, r := range results {
+				jResults[j] = toPolicyResultJSON(r)
+			}
+			report.Scenarios = append(report.Scenarios, scenarioReport{
+				Name:        spec.Name,
+				Title:       spec.Title,
+				NumRequests: spec.NumRequests,
+				Concurrency: spec.Concurrency,
+				Results:     jResults,
+			})
+		}
+
+	case sweepConcurrency:
+		report.Mode = "sweep:concurrency"
+		policies, err := resolvePolicies(*strategy, concurrencySweepPolicies)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(2)
+		}
+		reqsPerRun := *requests
+		if reqsPerRun <= 0 {
+			reqsPerRun = defaultSweepReq
+		}
+		fmt.Printf("## Concurrency Sweep — Scenario B (Hot-Prefix Burst)\n\n")
+		fmt.Printf("Replicas: %d | Requests/run: %d | Seeds: %v | Transport: %s\n\n",
+			*replicas, reqsPerRun, defaultSweepSeeds, *transport)
+
+		entries, err := runConcurrencySweep(
+			defaultSweepConcurrencies,
+			defaultSweepSeeds,
+			policies,
+			reqsPerRun,
+			*replicas,
+			*transport,
+			*kvThreshold,
+			*boundedLoad,
+			nil,
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "concurrency sweep failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Print(formatMarkdownTable(results))
+		fmt.Print(formatConcurrencySweepTable(entries))
+		report.ConcurrencySweep = entries
+
+	case sweepThresholds:
+		report.Mode = "sweep:thresholds"
+		reqsPerRun := *requests
+		if reqsPerRun <= 0 {
+			reqsPerRun = defaultHotBurstReq
+		}
+		conc := *concurrency
+		if conc <= 0 {
+			conc = defaultHotBurstC
+		}
+		fmt.Printf("## Threshold Sensitivity Sweep — Scenario B (prefix+load)\n\n")
+		fmt.Printf("Replicas: %d | Requests/run: %d | Concurrency: %d | Seed: %d | Transport: %s\n\n",
+			*replicas, reqsPerRun, conc, *seed, *transport)
+
+		entries, err := runThresholdSweep(
+			defaultSweepKVThresholds,
+			defaultSweepBoundedLoads,
+			reqsPerRun,
+			conc,
+			*seed,
+			*replicas,
+			*transport,
+			nil,
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "threshold sweep failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(formatThresholdSweepTable(entries))
+		report.ThresholdSweep = entries
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown -sweep %q (want none, concurrency, or thresholds)\n", *sweep)
+		os.Exit(2)
 	}
-	fmt.Printf("\nCompleted in %.2fs\n", time.Since(totalStart).Seconds())
+
+	report.ElapsedSeconds = time.Since(totalStart).Seconds()
+	if *outPath != "" {
+		if err := writeJSONReport(*outPath, report); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing JSON report: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nWrote JSON report to %s\n", *outPath)
+	}
+	fmt.Printf("\nCompleted in %.2fs\n", report.ElapsedSeconds)
 }

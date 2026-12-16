@@ -22,7 +22,3 @@ linters-settings:
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
-  exclude-rules:
-    - path: ^cmd/bench/
-      linters:
-        - noctx
