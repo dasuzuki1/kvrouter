@@ -43,7 +43,7 @@ flowchart LR
 ## Benchmarks
 
 ### Real-Hardware Benchmark — 2× `vLLM` on 1× NVIDIA T4 (Colab)
-Two live `vLLM` replicas (`Qwen/Qwen2.5-0.5B-Instruct`, `--enable-prefix-caching`, `--gpu-memory-utilization 0.42`, `--max-model-len 4096`) sharing one NVIDIA T4 (16 GB VRAM), warmed up prior to timing, with a unique prefix namespace per policy (8 shared ~2.4k-token system prompts, Zipf-like skew), `192` streaming requests per policy (`768` total) at concurrency `12`, `-bounded-load 1.8` (single run):
+Reproducible via [`benchmarks/colab_t4_vllm.ipynb`](benchmarks/colab_t4_vllm.ipynb). Two live `vLLM` replicas (`Qwen/Qwen2.5-0.5B-Instruct`, `--enable-prefix-caching`, `--gpu-memory-utilization 0.42`, `--max-model-len 4096`) sharing one NVIDIA T4 (16 GB VRAM), warmed up prior to timing, with a unique prefix namespace per policy (8 shared ~2.4k-token system prompts, Zipf-like skew), `192` streaming requests per policy (`768` total) at concurrency `12`, `-bounded-load 1.8` (single run):
 
 | Policy | vLLM KV Hit % | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | Errors | Spillovers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
