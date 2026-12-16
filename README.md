@@ -54,6 +54,7 @@ Reproducible via [`benchmarks/colab_t4_vllm.ipynb`](benchmarks/colab_t4_vllm.ipy
 
 - Both prefix-aware policies cut real-GPU **P95 TTFT by 40–43%** (`645.7–651.3ms → 365.6–387.8ms`) and **P99 TTFT by 25–66%** (`1102–1374ms → 468–825ms`) across `768` live streaming requests with `0` errors.
 - Note: both replicas shared one physical T4 GPU (single run with `-bounded-load 1.8`), so aggregate throughput is bounded by single-GPU SM/HBM contention while TTFT reflects real `vLLM` prefix-cache reuse.
+- **2× Dedicated NVIDIA T4 GPU Benchmark (Kaggle):** For isolated per-replica GPU contention, KV eviction stress (`48` distinct ~2.4k-token prompts, `--num-gpu-blocks-override 1500`), 3-seed concurrency sweeps, and a 3×3 threshold sensitivity grid on two separate T4 GPUs, see [`benchmarks/kaggle_t4x2_vllm.ipynb`](benchmarks/kaggle_t4x2_vllm.ipynb).
 
 ---
 
@@ -85,6 +86,53 @@ Zipfian (`s = 1.2`) across 16 shared system prompts (~3–4 KiB each) + unique p
 
 - **vs. `prefix-only`:** **-46.9% P99 TTFT** (127.9ms vs 240.7ms), **0 errors vs 81 HTTP 503s**, **+47.1% throughput**, and the **highest KV hit rate (77.8%)** via deterministic ring spillover.
 
+#### Router KV Prediction Accuracy (`prefix+load`)
+Comparing `kvrouter`'s local approximate byte-chunk prefix predictor (`kvrouter_prefix_match_ratio_sum / _count`) against actual backend KV-block cache hit rates (`PrefixHits / PrefixQueries`):
+
+| Scenario | Router Predicted KV Hit % | Actual Backend KV Hit % | Delta |
+| --- | ---: | ---: | ---: |
+| Scenario A — Shared-Prefix Multi-Turn / RAG | 71.6% | 64.6% | +7.0 pp |
+| Scenario B — Hot-Prefix Burst / Saturation | 77.5% | 79.4% | -1.9 pp |
+
+#### Multi-Seed Concurrency Sweep (3 Seeds)
+Reproducible via `go run ./cmd/bench -sweep=concurrency` on Scenario B (Hot-Prefix Burst, `Replicas: 4 | Requests/run: 80 | Seeds: [1, 2, 3] | Transport: inmem`):
+
+| Concurrency | Policy | P95 TTFT Mean (Min–Max) | Errors (Mean) | Spillovers (Mean) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | `least-connections` | 65.3ms (65.1–65.4ms) | 0.0 | 0.0 |
+| 4 | `prefix-only` | 63.8ms (61.4–65.0ms) | 0.0 | 0.0 |
+| 4 | `prefix+load` | 63.6ms (61.5–64.8ms) | 0.0 | 2.7 |
+| 8 | `least-connections` | 67.8ms (66.5–68.5ms) | 0.0 | 0.0 |
+| 8 | `prefix-only` | 138.7ms (132.6–142.8ms) | 0.0 | 0.0 |
+| 8 | `prefix+load` | 67.2ms (66.4–68.6ms) | 0.0 | 4.7 |
+| 12 | `least-connections` | 76.9ms (74.5–79.5ms) | 0.0 | 0.0 |
+| 12 | `prefix-only` | 178.9ms (137.4–200.7ms) | 42.0 | 0.0 |
+| 12 | `prefix+load` | 77.8ms (76.1–79.6ms) | 0.0 | 6.7 |
+| 16 | `least-connections` | 115.1ms (108.8–122.5ms) | 0.0 | 0.0 |
+| 16 | `prefix-only` | 183.9ms (174.7–195.8ms) | 49.0 | 0.0 |
+| 16 | `prefix+load` | 123.2ms (121.8–125.5ms) | 0.0 | 9.3 |
+| 24 | `least-connections` | 152.0ms (140.7–167.7ms) | 0.0 | 0.0 |
+| 24 | `prefix-only` | 222.2ms (192.1–237.2ms) | 57.7 | 0.0 |
+| 24 | `prefix+load` | 160.7ms (141.5–190.7ms) | 5.0 | 11.7 |
+| 32 | `least-connections` | 196.7ms (195.3–198.7ms) | 1.3 | 0.0 |
+| 32 | `prefix-only` | 210.5ms (194.1–242.3ms) | 58.3 | 0.0 |
+| 32 | `prefix+load` | 209.3ms (191.8–242.0ms) | 38.3 | 17.3 |
+
+#### 3×3 Threshold Sensitivity Sweep (`prefix+load`)
+Reproducible via `go run ./cmd/bench -sweep=thresholds` on Scenario B (`Replicas: 4 | Requests/run: 120 | Concurrency: 16 | Seed: 42 | Transport: inmem`):
+
+| KV Threshold | Bounded Load | KV Hit Rate | P95 TTFT | P99 TTFT | Errors | Spillovers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.80 | 1.25 | 72.7% | 123.0ms | 128.4ms | 0 | 53 |
+| 0.80 | 1.50 | 71.8% | 135.3ms | 182.5ms | 0 | 62 |
+| 0.80 | 1.80 | 72.1% | 142.2ms | 190.3ms | 35 | 64 |
+| 0.90 | 1.25 | 68.8% | 122.9ms | 137.7ms | 0 | 69 |
+| 0.90 | 1.50 | 74.1% | 127.3ms | 143.4ms | 0 | 53 |
+| 0.90 | 1.80 | 73.1% | 167.3ms | 236.2ms | 2 | 58 |
+| 0.95 | 1.25 | 74.9% | 126.1ms | 131.1ms | 0 | 55 |
+| 0.95 | 1.50 | 72.6% | 132.2ms | 183.3ms | 0 | 56 |
+| 0.95 | 1.80 | 74.0% | 171.4ms | 190.8ms | 9 | 46 |
+
 ### Hot-Path Microbenchmarks (Apple M3 Pro, Go 1.24)
 Reproduce with `make bench`:
 
@@ -96,6 +144,40 @@ Reproduce with `make bench`:
 | `BenchmarkStoreRecord` (sharded LRU touch/insert) | `0.18 µs/op` | `0 B/op`, `0 allocs` |
 
 Combined hot-path routing overhead: **~15.2 µs** (13× below the 200 µs P99 target).
+
+---
+
+## Related Work & Tradeoffs
+
+| System | Architecture & Runtime | KV-Cache Awareness | What `kvrouter` Does Differently | What They Do Better |
+| --- | --- | --- | --- | --- |
+| **`kvrouter` (this repo)** | Single Go binary, zero external Go deps, embedded UI & K8s `EndpointSlice` watcher | 64-shard byte-chunk xxHash64 LRU/TTL predictor + scraped `/metrics` KV pressure | Minimal operational footprint (no Envoy, Redis, or CRDs required); deterministic consistent-hash ring spillover on hot-prefix bursts; backend-agnostic (`vLLM`, `llama-server`, `ollama`). | — |
+| **`llm-d` + K8s GAIE (EPP)** | Envoy Gateway + Kubernetes Gateway API Inference Extension (`EndpointPicker`) | Token-level prefix indexing + vLLM KV-cache event streaming + LoRA/SLO routing | No Envoy/Gateway API control-plane dependency; ~15 µs in-process L7 proxy + router in one binary. | Exact KV-cache residency via vLLM KV-events, disaggregated prefill/decode (P/D) scheduling, LoRA-aware routing, native K8s Gateway API integration. |
+| **`vLLM Production Stack`** | Python/K8s router + Helm stack tightly coupled to vLLM | Prefix-aware + session/round-robin routing with vLLM metrics | Pure Go hot path (low GC/tail latency, zero Python GIL), deterministic bounded-load spillover, supports `llama.cpp`/`ollama` alongside vLLM. | Deep vLLM ecosystem integration, LMCache / KV-offload coordination, multi-model routing out of the box. |
+| **`SGLang Router`** | Rust data-parallel router for SGLang / RadixAttention | Radix-tree cache-aware routing + load balancing | Backend-agnostic HTTP/SSE proxy with K8s `EndpointSlice` discovery and KEDA autoscaling; works with any OpenAI-compatible server. | Exact radix-tree prefix tracking aligned with SGLang's RadixAttention, disaggregated P/D support, ultra-low-overhead Rust runtime. |
+| **`ByteDance AIBrix`** | Kubernetes control plane + Envoy/Gateway plugins + distributed KV-cache engine | Distributed KV-cache registry + prefix/load-aware routing | Zero-dependency single binary with no control-plane CRDs or external cache-transfer cluster required. | Cross-node KV-cache migration/offloading, multi-tenant autoscaling, LoRA management, fleet-scale GPU orchestration. |
+| **`NVIDIA Dynamo`** | Distributed Rust/Python inference serving framework (NATS/etcd + KVBM) | Exact KV-block event tracking across workers + KV Block Manager | Lightweight standalone proxy that drops in front of existing OpenAI-compatible servers without adopting a full serving runtime. | Disaggregated prefill/decode (P/D) with NIXL RDMA KV transfer, exact block-level KV event tracking, dynamic GPU worker scheduling. |
+
+In short, `kvrouter` intentionally trades **exact engine-level KV-cache event streams and disaggregated P/D** for a **single-binary, zero-dependency Go router** with deterministic bounded-load ring spillover that can be dropped in front of any `vLLM`, `llama-server`, or `ollama` fleet in minutes.
+
+---
+
+## Formal Verification & CI
+
+- **Formal Z3 Invariant Proofs ([`scripts/verify_formal.py`](scripts/verify_formal.py)):** Models the exact routing and cache formulas from `internal/router/router.go`, `internal/router/ring.go`, and `internal/prefix/store.go` in Z3 SMT to prove 5 core invariants (with non-vacuity `sat` checks on premises and `unsat` on negated invariants):
+  1. **Hard KV-Cache Guardrail** (`KVThreshold = 0.90` admission gate)
+  2. **Bounded-Load Cap** (`loadCap = max(MinBoundedCap, ceil(1.25 * avgLoad))`)
+  3. **Composite Score Monotonicity** (`0.55*match - 0.30*normLoad - 0.15*kv` + `KVDecayThreshold = 0.85` decay monotonicity)
+  4. **Prefix Store Memory Bound** (inductive LRU/eviction bound + 64-shard capacity partition)
+  5. **Spillover Termination** (`GetN` target clamp, wrap-around bounds, no duplicate replicas, `<= R` step termination)
+  ```bash
+  python3 scripts/verify_formal.py --require-z3   # requires pip install z3-solver
+  ```
+- **GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs 4 automated gates on every push and PR:
+  - `go-quality`: `gofmt`, `go vet`, strict `golangci-lint` (`.golangci.yml`), and `go test -race -count=1 ./...`
+  - `fuzz-and-bench`: `make fuzz FUZZTIME=5s` + `make bench-e2e` asserting `0` errors on `prefix+load` in both scenarios
+  - `helm-lint`: `helm lint` + `helm template` validation for `deploy/helm/kvrouter`
+  - `formal-z3`: installs `z3-solver` and runs `python3 scripts/verify_formal.py --require-z3`
 
 ---
 
@@ -172,8 +254,14 @@ See [deploy/helm/README.md](deploy/helm/README.md) for full Helm and KEDA config
 
 ```text
 .
+├── .github/workflows/
+│   └── ci.yml          # GitHub Actions CI (go-quality, fuzz-and-bench, helm-lint, formal-z3)
+├── .golangci.yml       # Strict golangci-lint configuration (errcheck, govet, staticcheck, noctx, ...)
+├── benchmarks/
+│   ├── colab_t4_vllm.ipynb    # Real-GPU 2x vLLM on 1x T4 (Colab) benchmark notebook
+│   └── kaggle_t4x2_vllm.ipynb # Real-GPU 2x vLLM on 2x T4 (Kaggle) eviction, burst & sweep notebook
 ├── cmd/
-│   ├── bench/          # Deterministic end-to-end workload & policy benchmark harness
+│   ├── bench/          # Deterministic end-to-end workload, prediction accuracy & sweep harness
 │   ├── kvrouter/       # Production L7 prefix-aware router binary
 │   └── mockvllm/       # Multi-replica LRU KV-cache + SSE vLLM simulator
 ├── internal/
@@ -189,7 +277,8 @@ See [deploy/helm/README.md](deploy/helm/README.md) for full Helm and KEDA config
 │   ├── bench_real.sh   # Real-model (llama-server / ollama) strategy comparison benchmark
 │   ├── bench_client.py # Stdlib-only streaming OpenAI benchmark client
 │   ├── demo_llama.sh   # Local multi-replica llama-server + kvrouter demo script
-│   └── ollama_shim.py  # Lightweight Prometheus /metrics shim for bare ollama backends
+│   ├── ollama_shim.py  # Lightweight Prometheus /metrics shim for bare ollama backends
+│   └── verify_formal.py # Z3 SMT formal proofs for 5 routing & prefix-store invariants
 ├── deploy/helm/kvrouter/  # Helm chart (Deployment, Service, ServiceMonitor, KEDA ScaledObject)
 └── Makefile
 ```
