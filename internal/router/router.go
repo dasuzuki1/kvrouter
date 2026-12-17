@@ -310,16 +310,33 @@ func (r *Router) routeLeastConn(candidates []replicaSnapshot) (Decision, error) 
 	if r.allQueueOverloaded(candidates) {
 		return Decision{}, ErrOverloaded
 	}
-	best := candidates[0]
-	for _, c := range candidates[1:] {
-		if c.effLoad < best.effLoad {
-			best = c
-		}
-	}
+	best := r.pickLeastLoaded(candidates, false, false)
 	return Decision{
 		Replica: best.rep,
 		Reason:  ReasonLeastConn,
 	}, nil
+}
+
+// pickLeastLoaded selects the replica with the lowest effLoad (and optionally
+// lowest kvUsage on equal effLoad), rotating the starting offset via rrCounter
+// so equal-load ties distribute evenly instead of biasing toward candidates[0].
+func (r *Router) pickLeastLoaded(candidates []replicaSnapshot, eligibleOnly, breakByKV bool) replicaSnapshot {
+	n := len(candidates)
+	start := int((r.rrCounter.Add(1) - 1) % uint64(n))
+	bestIdx := -1
+	for offset := 0; offset < n; offset++ {
+		idx := (start + offset) % n
+		c := candidates[idx]
+		if eligibleOnly && !c.eligible {
+			continue
+		}
+		if bestIdx == -1 ||
+			c.effLoad < candidates[bestIdx].effLoad ||
+			(breakByKV && c.effLoad == candidates[bestIdx].effLoad && c.kvUsage < candidates[bestIdx].kvUsage) {
+			bestIdx = idx
+		}
+	}
+	return candidates[bestIdx]
 }
 
 func (r *Router) routePrefixOnly(candidates []replicaSnapshot, hashes []uint64) (Decision, error) {
@@ -360,12 +377,7 @@ func (r *Router) routePrefixOnly(candidates []replicaSnapshot, hashes []uint64) 
 		}
 	}
 
-	best := candidates[0]
-	for _, c := range candidates[1:] {
-		if c.effLoad < best.effLoad {
-			best = c
-		}
-	}
+	best := r.pickLeastLoaded(candidates, false, false)
 	return Decision{
 		Replica: best.rep,
 		Reason:  ReasonConsistentHash,
@@ -444,12 +456,7 @@ func (r *Router) routePrefixLoad(candidates []replicaSnapshot, hashes []uint64) 
 		if r.allQueueOverloaded(candidates) {
 			return Decision{}, ErrOverloaded
 		}
-		best := candidates[0]
-		for _, c := range candidates[1:] {
-			if c.effLoad < best.effLoad || (c.effLoad == best.effLoad && c.kvUsage < best.kvUsage) {
-				best = c
-			}
-		}
+		best := r.pickLeastLoaded(candidates, false, true)
 		return Decision{
 			Replica:    best.rep,
 			MatchRatio: best.matchRatio,
@@ -552,16 +559,7 @@ func (r *Router) routePrefixLoad(candidates []replicaSnapshot, hashes []uint64) 
 	}
 
 	// Fallback when len(hashes) == 0 or ring has no matching eligible replica: least-loaded eligible.
-	bestIdx := -1
-	for i := range candidates {
-		if !candidates[i].eligible {
-			continue
-		}
-		if bestIdx == -1 || candidates[i].effLoad < candidates[bestIdx].effLoad {
-			bestIdx = i
-		}
-	}
-	chosen := candidates[bestIdx]
+	chosen := r.pickLeastLoaded(candidates, true, false)
 	return Decision{
 		Replica:    chosen.rep,
 		MatchRatio: chosen.matchRatio,

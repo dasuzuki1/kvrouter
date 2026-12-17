@@ -661,6 +661,56 @@ func TestRouterConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestLeastConnFairTieBreaking(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Strategy = StrategyLeastConn
+	r := New(cfg, nil, nil)
+	for i := 0; i < 4; i++ {
+		r.AddReplica(fmt.Sprintf("rep-%d", i), fmt.Sprintf("http://127.0.0.1:%d", 8000+i))
+	}
+
+	// All replicas tied at effLoad == 0: 40 routes must split 10/10/10/10, not 40/0/0/0.
+	counts := make(map[string]int, 4)
+	for i := 0; i < 40; i++ {
+		dec, err := r.Route(nil, nil)
+		if err != nil {
+			t.Fatalf("Route %d failed: %v", i, err)
+		}
+		if dec.Reason != ReasonLeastConn {
+			t.Fatalf("got reason %s, want %s", dec.Reason, ReasonLeastConn)
+		}
+		counts[dec.Replica.ID]++
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("rep-%d", i)
+		if counts[id] != 10 {
+			t.Errorf("replica %s got %d tied routes, want 10 (all counts=%v)", id, counts[id], counts)
+		}
+	}
+
+	// Strictly lower-load replica must still win regardless of rotation offset.
+	for i := 0; i < 4; i++ {
+		running := 5
+		if i == 2 {
+			running = 1
+		}
+		r.UpdateTelemetry(fmt.Sprintf("rep-%d", i), metrics.ReplicaTelemetry{
+			Running:      running,
+			KVCacheUsage: 0.2,
+			Healthy:      true,
+		})
+	}
+	for i := 0; i < 8; i++ {
+		dec, err := r.Route(nil, nil)
+		if err != nil {
+			t.Fatalf("Route failed: %v", err)
+		}
+		if dec.Replica.ID != "rep-2" {
+			t.Fatalf("iter %d: got %s, want rep-2 (lowest load)", i, dec.Replica.ID)
+		}
+	}
+}
+
 func BenchmarkRoute(b *testing.B) {
 	r := New(DefaultConfig(), nil, nil)
 	for i := 0; i < 8; i++ {
