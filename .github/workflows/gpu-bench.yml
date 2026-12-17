@@ -1,0 +1,221 @@
+name: Manual AWS GPU Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      instance_type:
+        description: "EC2 GPU instance type (12xlarge = 4 isolated GPUs; xlarge = 1 shared GPU)"
+        type: choice
+        default: g6.12xlarge
+        options:
+          - g6.12xlarge
+          - g5.12xlarge
+          - g4dn.12xlarge
+          - g6.xlarge
+          - g5.xlarge
+          - g4dn.xlarge
+      replicas:
+        description: "Number of vLLM replicas (2 or 4)"
+        type: choice
+        default: "2"
+        options:
+          - "2"
+          - "4"
+      use_spot:
+        description: "Request EC2 Spot instance (~60-70% cheaper)"
+        type: boolean
+        default: true
+      max_runtime_minutes:
+        description: "Hard OS auto-terminate failsafe (minutes)"
+        type: string
+        default: "35"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: gpu-bench
+  cancel-in-progress: false
+
+jobs:
+  aws-gpu-bench:
+    name: Run vLLM Benchmark on Ephemeral AWS GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-west-2' }}
+      S3_BUCKET: ${{ vars.AWS_BENCH_S3_BUCKET }}
+      INSTANCE_PROFILE: ${{ vars.AWS_BENCH_INSTANCE_PROFILE || 'kvrouter-gpu-bench-ec2' }}
+      INSTANCE_TYPE: ${{ inputs.instance_type }}
+      REPLICAS: ${{ inputs.replicas }}
+      USE_SPOT: ${{ inputs.use_spot }}
+      MAX_RUNTIME_MIN: ${{ inputs.max_runtime_minutes }}
+    steps:
+      - name: Validate required repository variables
+        run: |
+          if [ -z "${{ vars.AWS_BENCH_ROLE_ARN }}" ]; then
+            echo "::error::Missing repository variable AWS_BENCH_ROLE_ARN. Run scripts/aws_bench_setup.sh first."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_BENCH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: kvrouter-gpu-bench-${{ github.run_id }}
+
+      - name: Launch ephemeral GPU EC2 instance
+        id: launch
+        run: |
+          set -euo pipefail
+          AMI_ID=$(aws ssm get-parameter \
+            --name "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id" \
+            --query "Parameter.Value" --output text)
+          echo "Resolved AWS Deep Learning GPU AMI: ${AMI_ID}"
+
+          # Hardware-level billing failsafe: instance self-terminates even if GitHub Actions crashes
+          USER_DATA=$(cat <<EOF | base64 -w 0
+          #!/bin/bash
+          set -euxo pipefail
+          shutdown -h +${MAX_RUNTIME_MIN} "kvrouter gpu-bench hard timeout failsafe"
+          EOF
+          )
+
+          EXTRA_ARGS=()
+          if [ "${USE_SPOT}" = "true" ]; then
+            EXTRA_ARGS+=(--instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}')
+          fi
+
+          INSTANCE_ID=$(aws ec2 run-instances \
+            --image-id "${AMI_ID}" \
+            --instance-type "${INSTANCE_TYPE}" \
+            --iam-instance-profile "Name=${INSTANCE_PROFILE}" \
+            --instance-initiated-shutdown-behavior terminate \
+            --user-data "${USER_DATA}" \
+            --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":100,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
+            --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=kvrouter-gpu-bench-${GITHUB_RUN_ID}},{Key=Project,Value=kvrouter},{Key=Purpose,Value=gpu-bench},{Key=GitHubRunId,Value=${GITHUB_RUN_ID}}]" \
+            "${EXTRA_ARGS[@]}" \
+            --query "Instances[0].InstanceId" --output text)
+
+          echo "instance_id=${INSTANCE_ID}" >> "${GITHUB_OUTPUT}"
+          echo "Launched EC2 instance: ${INSTANCE_ID} (${INSTANCE_TYPE}, spot=${USE_SPOT})"
+
+          aws ec2 wait instance-running --instance-ids "${INSTANCE_ID}"
+          echo "Waiting for SSM agent to come online on ${INSTANCE_ID}..."
+          for i in $(seq 1 36); do
+            STATUS=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+              --query "InstanceInformationList[0].PingStatus" --output text 2>/dev/null || true)
+            if [ "${STATUS}" = "Online" ]; then
+              echo "SSM agent online after $((i * 5))s."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Timed out waiting for SSM agent on ${INSTANCE_ID}"
+          exit 1
+
+      - name: Run kvrouter vLLM benchmark via SSM
+        id: bench
+        run: |
+          set -euo pipefail
+          INSTANCE_ID="${{ steps.launch.outputs.instance_id }}"
+          S3_PREFIX=""
+          if [ -n "${S3_BUCKET}" ]; then
+            S3_PREFIX="s3://${S3_BUCKET}/kvrouter-bench/${GITHUB_RUN_ID}"
+          fi
+
+          cat > /tmp/remote_cmds.json <<EOF
+          {
+            "commands": [
+              "set -euxo pipefail",
+              "export HOME=/root",
+              "cd /tmp",
+              "nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader",
+              "if ! command -v go >/dev/null 2>&1 || ! go version | grep -q go1.24; then curl -fsSL https://go.dev/dl/go1.24.2.linux-amd64.tar.gz | tar -C /usr/local -xz; fi",
+              "export PATH=/usr/local/go/bin:\$PATH",
+              "python3 -m pip install -q --upgrade pip vllm httpx matplotlib",
+              "rm -rf /tmp/kvrouter && git clone --depth 1 --branch ${GITHUB_REF_NAME} https://github.com/${GITHUB_REPOSITORY}.git /tmp/kvrouter",
+              "cd /tmp/kvrouter && go build -o bin/kvrouter ./cmd/kvrouter",
+              "python3 scripts/run_vllm_bench.py --replicas ${REPLICAS} --kvrouter-bin bin/kvrouter --out-dir /tmp/results",
+              "if [ -n '${S3_PREFIX}' ]; then aws s3 cp --recursive /tmp/results '${S3_PREFIX}/'; fi",
+              "echo '=== KVROUTER_SUMMARY_BEGIN ==='",
+              "cat /tmp/results/summary.md",
+              "echo '=== KVROUTER_SUMMARY_END ==='"
+            ],
+            "executionTimeout": ["2400"]
+          }
+          EOF
+
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file:///tmp/remote_cmds.json \
+            --query "Command.CommandId" --output text)
+          echo "Dispatched SSM command: ${CMD_ID}"
+
+          while true; do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "${CMD_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --query "Status" --output text 2>/dev/null || echo "Pending")
+            echo "SSM status: ${STATUS}"
+            case "${STATUS}" in
+              Success)
+                break
+                ;;
+              Failed|Cancelled|TimedOut|Cancelling)
+                aws ssm get-command-invocation \
+                  --command-id "${CMD_ID}" \
+                  --instance-id "${INSTANCE_ID}" \
+                  --query "StandardErrorContent" --output text || true
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+
+          mkdir -p results
+          aws ssm get-command-invocation \
+            --command-id "${CMD_ID}" \
+            --instance-id "${INSTANCE_ID}" \
+            --query "StandardOutputContent" --output text > results/ssm_stdout.txt
+
+          awk '/=== KVROUTER_SUMMARY_BEGIN ===/{flag=1;next}/=== KVROUTER_SUMMARY_END ===/{flag=0}flag' \
+            results/ssm_stdout.txt > results/summary.md || true
+          if [ -s results/summary.md ]; then
+            cat results/summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ -n "${S3_PREFIX}" ]; then
+            aws s3 cp --recursive "${S3_PREFIX}/" results/
+          fi
+
+      - name: Upload benchmark results artifact
+        if: always() && hashFiles('results/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-bench-${{ inputs.instance_type }}-r${{ inputs.replicas }}-${{ github.run_id }}
+          path: results/
+          retention-days: 30
+
+      - name: Terminate ephemeral GPU EC2 instance
+        if: always()
+        run: |
+          set -euo pipefail
+          INSTANCE_ID="${{ steps.launch.outputs.instance_id }}"
+          if [ -z "${INSTANCE_ID}" ]; then
+            INSTANCE_ID=$(aws ec2 describe-instances \
+              --filters "Name=tag:GitHubRunId,Values=${GITHUB_RUN_ID}" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+              --query "Reservations[].Instances[].InstanceId" --output text || true)
+          fi
+          if [ -n "${INSTANCE_ID}" ]; then
+            echo "Terminating EC2 instance(s): ${INSTANCE_ID}"
+            aws ec2 terminate-instances --instance-ids ${INSTANCE_ID}
+            aws ec2 wait instance-terminated --instance-ids ${INSTANCE_ID}
+            echo "Cleanup complete."
+          else
+            echo "No instance to terminate."
+          fi
