@@ -318,7 +318,7 @@ def detect_gpus():
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def launch_vllm_replicas(model: str, ports, num_gpus: int, blocks_override: int):
+def launch_vllm_replicas(model: str, ports, num_gpus: int, blocks_override: int, extra_args=()):
     procs = []
     for idx, port in enumerate(ports):
         gpu_id = idx if num_gpus >= len(ports) else (idx % num_gpus)
@@ -332,6 +332,7 @@ def launch_vllm_replicas(model: str, ports, num_gpus: int, blocks_override: int)
             "--num-gpu-blocks-override", str(blocks_override),
             "--max-model-len", "4096",
             "--disable-log-requests",
+            *extra_args,
         ]
         if num_gpus < len(ports):
             util = max(0.25, round(0.84 / math.ceil(len(ports) / num_gpus), 2))
