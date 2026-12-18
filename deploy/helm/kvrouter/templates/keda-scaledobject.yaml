@@ -1,9 +1,14 @@
 {{- if .Values.keda.enabled }}
+{{- $sel := .Values.keda.metricSelector | default (printf "namespace=%q,pod=~%q" (include "kvrouter.discoveryNamespace" .) (printf "%s-.*" .Values.keda.scaleTargetRef.name)) }}
+# Both triggers use AverageValue, so the HPA computes
+#   desiredReplicas = ceil(query / threshold)
+# and each query must therefore be a fleet-wide SUM, not an avg (an avg would be
+# divided by the replica count twice and pin the fleet to a fixed size).
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
   name: {{ include "kvrouter.fullname" . }}-vllm-autoscaler
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ include "kvrouter.discoveryNamespace" . }}
   labels:
     {{- include "kvrouter.labels" . | nindent 4 }}
 spec:
@@ -20,19 +25,23 @@ spec:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   triggers:
+    # Requests in flight (running + waiting) across all backends, targeting
+    # inflightPerReplica per pod. Unlike waiting-queue depth alone, this does not
+    # fall to zero once a scale-up drains the queue, so it does not flap.
     - type: prometheus
+      name: inflight
+      metricType: AverageValue
       metadata:
         serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
-        query: 'avg(vllm:gpu_cache_usage_perc{namespace="{{ .Release.Namespace }}"})'
-        threshold: {{ .Values.keda.triggers.vllmKVCacheUsageThreshold | quote }}
+        query: '(sum(vllm:num_requests_running{ {{- $sel -}} }) or vector(0)) + (sum(vllm:num_requests_waiting{ {{- $sel -}} }) or vector(0))'
+        threshold: {{ .Values.keda.triggers.inflightPerReplica | quote }}
+    # Total KV-cache usage (sum of per-pod ratios), targeting
+    # kvCacheUsagePerReplica per pod, to add capacity before preemption.
     - type: prometheus
+      name: kv-cache
+      metricType: AverageValue
       metadata:
         serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
-        query: 'avg(vllm:num_requests_waiting{namespace="{{ .Release.Namespace }}"})'
-        threshold: {{ .Values.keda.triggers.vllmQueueWaitingThreshold | quote }}
-    - type: prometheus
-      metadata:
-        serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
-        query: 'avg(kvrouter_backend_kv_cache_usage{namespace="{{ .Release.Namespace }}"})'
-        threshold: {{ .Values.keda.triggers.routerKVCacheUsageThreshold | quote }}
+        query: 'sum(vllm:kv_cache_usage_perc{ {{- $sel -}} }) or vector(0)'
+        threshold: {{ .Values.keda.triggers.kvCacheUsagePerReplica | quote }}
 {{- end }}

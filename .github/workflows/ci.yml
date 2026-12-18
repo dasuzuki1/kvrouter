@@ -99,7 +99,36 @@ jobs:
         run: helm lint deploy/helm/kvrouter
 
       - name: Render Helm chart templates
-        run: helm template kvrouter deploy/helm/kvrouter > /dev/null
+        run: |
+          helm template kvrouter deploy/helm/kvrouter > /dev/null
+          helm template kvrouter deploy/helm/kvrouter -f deploy/e2e/values-kind.yaml > /dev/null
+
+  e2e-kind:
+    name: KEDA Autoscaling E2E (kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind
+        run: |
+          curl -sSLo kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          chmod +x kind && sudo mv kind /usr/local/bin/kind
+
+      - name: Run end-to-end autoscaling test
+        run: ./scripts/e2e_kind.sh
+
+      - name: Upload timeline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-kind-result
+          path: e2e-kind-result.json
+          if-no-files-found: ignore
 
   formal-z3:
     name: Formal Verification (Z3)

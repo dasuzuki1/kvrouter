@@ -16,7 +16,7 @@ Standard L7 load balancers (round-robin, least-connections, Kubernetes `Service`
 - **Embedded live observability Web UI (`GET /ui` & `GET /api/stats`)**: Zero-dependency HTML/JS dashboard embedded via `//go:embed` showing per-replica KV-cache usage, queue depth, in-flight SSE streams, prefix hit rates, TTFT P50/P95/P99 latency, and routing decision breakdowns in real time.
 - **Zero-dependency Kubernetes `EndpointSlice` discovery (`internal/discovery`)**: Watches `discovery.k8s.io/v1` `EndpointSlices` directly over stdlib HTTPS (with projected ServiceAccount token rotation, 410 relist recovery, and exponential backoff), gracefully draining terminating/not-ready pods out of the hash ring and `PrefixStore` without dropping in-flight SSE streams.
 - **Real local & GPU model support (`vLLM`, `llama-server`, `ollama`)**: Validated end-to-end against live `vLLM` (4× isolated NVIDIA L4 and 2× NVIDIA T4 GPUs) as well as OpenAI-compatible `llama.cpp` (`llama-server`) and `ollama` backends (`scripts/demo_llama.sh`, `scripts/bench_real.sh`).
-- **KV-cache pressure autoscaling**: Kubernetes Helm chart with Prometheus `ServiceMonitor` and KEDA `ScaledObject` scaling inference pods on `vllm:gpu_cache_usage_perc` and `vllm:num_requests_waiting` (with fast scale-up and 300s anti-thrashing scale-down) rather than CPU utilization.
+- **KV-cache pressure autoscaling**: Kubernetes Helm chart with Prometheus `ServiceMonitor`/`PodMonitor` and a KEDA `ScaledObject` scaling inference pods on fleet-wide requests in flight (`vllm:num_requests_running` + `vllm:num_requests_waiting`) and `vllm:kv_cache_usage_perc` rather than CPU utilization, with fast scale-up and 300s anti-thrashing scale-down. Verified end to end on kind by `make e2e-kind` (see section 4).
 
 ---
 
@@ -348,12 +348,16 @@ make demo-llama-down
   -k8s-port 8000 \
   -strategy prefix+load
 
-# Or deploy via Helm + KEDA:
+# Or deploy via Helm + KEDA, with the same EndpointSlice discovery:
 helm upgrade --install kvrouter ./deploy/helm/kvrouter \
   --namespace inference --create-namespace \
-  --set router.backends="{http://vllm-0.vllm-headless:8000,http://vllm-1.vllm-headless:8000}" \
-  --set keda.enabled=true
+  --set discovery.mode=k8s \
+  --set discovery.service=vllm-inference \
+  --set keda.scaleTargetRef.name=vllm-inference
 ```
+
+`make e2e-kind` runs the whole stack on a local kind cluster without a GPU. It uses `mockvllm` pods as the backend Deployment, a minimal Prometheus Operator, and KEDA. It applies load, lowers it, then goes idle, and checks three things: KEDA scaled the backends out and back in, kvrouter's backend set tracked the ready pods through EndpointSlices, and no requests failed while pods were drained.
+
 See [deploy/helm/README.md](deploy/helm/README.md) for full Helm and KEDA configuration details.
 
 ---

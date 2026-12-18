@@ -29,6 +29,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      serviceAccountName: {{ include "kvrouter.serviceAccountName" . }}
+      automountServiceAccountToken: {{ eq .Values.discovery.mode "k8s" }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.podSecurityContext }}
       securityContext:
@@ -40,7 +42,15 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "-listen=:8080"
-            {{- if kindIs "slice" .Values.router.backends }}
+            {{- if eq .Values.discovery.mode "k8s" }}
+            {{- if not .Values.discovery.service }}
+            {{- fail "discovery.service is required when discovery.mode=k8s" }}
+            {{- end }}
+            - "-discovery=k8s"
+            - "-k8s-namespace={{ include "kvrouter.discoveryNamespace" . }}"
+            - "-k8s-service={{ .Values.discovery.service }}"
+            - "-k8s-port={{ .Values.discovery.port }}"
+            {{- else if kindIs "slice" .Values.router.backends }}
             - "-backends={{ join "," .Values.router.backends }}"
             {{- else }}
             - "-backends={{ .Values.router.backends }}"

@@ -1,0 +1,54 @@
+# kvrouter chart values for the kind end-to-end test (scripts/e2e_kind.sh).
+replicaCount: 1
+image:
+  repository: kvrouter
+  tag: e2e
+  pullPolicy: Never
+
+discovery:
+  mode: k8s
+  service: vllm-inference
+  port: 8000
+
+router:
+  scrapeInterval: "250ms"
+
+serviceMonitor:
+  enabled: true
+  interval: "5s"
+
+backendPodMonitor:
+  enabled: true
+  selector:
+    app: vllm-inference
+  port: http
+  interval: "2s"
+
+# Compressed timings so a full scale-out and scale-in fits in a few minutes.
+keda:
+  enabled: true
+  scaleTargetRef:
+    name: vllm-inference
+  prometheusServerAddress: "http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"
+  pollingInterval: 5
+  cooldownPeriod: 30
+  minReplicaCount: 1
+  maxReplicaCount: 6
+  triggers:
+    inflightPerReplica: "4"   # mockvllm runs 4 at a time per pod
+    kvCacheUsagePerReplica: "0.9"
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 4
+              periodSeconds: 15
+        scaleDown:
+          stabilizationWindowSeconds: 30
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 15

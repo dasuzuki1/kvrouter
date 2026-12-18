@@ -2,3 +2,5 @@ bin/
 *.test
 *.out
 .DS_Store
+e2e-kind-result.json
+scripts/__pycache__/

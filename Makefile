@@ -1,4 +1,4 @@
-.PHONY: all build test vet race bench bench-e2e fuzz demo-llama demo-llama-down lint install-hooks clean
+.PHONY: all build test vet race bench bench-e2e e2e-kind fuzz demo-llama demo-llama-down lint install-hooks clean
 
 BIN_DIR := bin
 FUZZTIME ?= 10s
@@ -25,6 +25,10 @@ bench:
 
 bench-e2e:
 	go run ./cmd/bench -scenario=all
+
+# kind + KEDA + Prometheus Operator end-to-end autoscaling test (no GPU).
+e2e-kind:
+	./scripts/e2e_kind.sh
 
 fuzz:
 	go test -fuzz=FuzzExtract -fuzztime=$(FUZZTIME) ./internal/prefix

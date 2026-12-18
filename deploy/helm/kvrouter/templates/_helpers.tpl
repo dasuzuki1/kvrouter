@@ -49,3 +49,21 @@ Selector labels
 app.kubernetes.io/name: {{ include "kvrouter.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+ServiceAccount name
+*/}}
+{{- define "kvrouter.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create }}
+{{- default (include "kvrouter.fullname" .) .Values.serviceAccount.name }}
+{{- else }}
+{{- default "default" .Values.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/*
+Namespace of the backend Service watched by -discovery=k8s
+*/}}
+{{- define "kvrouter.discoveryNamespace" -}}
+{{- default .Release.Namespace .Values.discovery.namespace }}
+{{- end }}

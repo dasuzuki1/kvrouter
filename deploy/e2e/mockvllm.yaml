@@ -1,0 +1,64 @@
+# CPU stand-in for a vLLM Deployment: one mockvllm replica per pod, exposing the same
+# /v1/completions API and vllm:* Prometheus metrics. Small per-pod capacity
+# (4 running) so a laptop-sized load forces KEDA to scale out.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-inference
+  labels:
+    app: vllm-inference
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-inference
+  template:
+    metadata:
+      labels:
+        app: vllm-inference
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mockvllm
+          image: kvrouter:e2e
+          imagePullPolicy: Never
+          command: ["/mockvllm"]
+          args:
+            - -replicas=1
+            - -host=0.0.0.0
+            - -base-port=8000
+            - -max-running=4
+            - -max-waiting=64
+            # Large cache: mock usage counts idle cached blocks (vLLM does not), so keep
+            # it well under the KV trigger to exercise the in-flight trigger alone.
+            - -max-blocks=4096
+            - -tpot-ms=20
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+          lifecycle:
+            # Keep serving while the endpoint removal propagates to kvrouter.
+            preStop:
+              sleep:
+                seconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-inference
+spec:
+  selector:
+    app: vllm-inference
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

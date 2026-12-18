@@ -34,8 +34,28 @@ service:
   type: ClusterIP
   port: 8080
 
+serviceAccount:
+  create: true
+  # Defaults to the release fullname when create=true, "default" otherwise.
+  name: ""
+
+# How kvrouter finds backends.
+#   static: fixed router.backends list (no Kubernetes API access needed).
+#   k8s:    watch the EndpointSlices of discovery.service, so replicas added or
+#           removed by KEDA are picked up live and terminating pods are drained.
+#           Creates a Role/RoleBinding for get/list/watch on endpointslices.
+discovery:
+  mode: static
+  # Backend (e.g. vLLM) Service name; required when mode=k8s.
+  service: ""
+  # Namespace of that Service; defaults to the release namespace.
+  namespace: ""
+  # Backend container port to send traffic to.
+  port: 8000
+
 # Router configuration flags passed directly to cmd/kvrouter.
 router:
+  # Used only when discovery.mode=static.
   # List of upstream LLM backend URLs (joined with commas for -backends).
   # A comma-separated string is also accepted (e.g. via --set).
   backends:
@@ -85,8 +105,8 @@ serviceMonitor:
   scrapeTimeout: "10s"
   labels: {}
 
-# KEDA ScaledObject targeting the upstream LLM inference Deployment (e.g. vLLM)
-# using KV-cache utilization and waiting-queue depth triggers.
+# KEDA ScaledObject that scales the backend (vLLM) Deployment. It is created in
+# the backend namespace (discovery.namespace, else the release namespace).
 keda:
   enabled: true
   scaleTargetRef:
@@ -94,17 +114,20 @@ keda:
     kind: Deployment
     name: vllm-inference
   prometheusServerAddress: "http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"
+  # PromQL label matchers selecting the backend pods' series. Default:
+  #   namespace="<backend namespace>",pod=~"<scaleTargetRef.name>-.*"
+  metricSelector: ""
   pollingInterval: 15
   cooldownPeriod: 300
   minReplicaCount: 1
   maxReplicaCount: 8
   triggers:
-    # Average vLLM GPU KV-cache utilization across pods in the release namespace.
-    vllmKVCacheUsageThreshold: "0.78"
-    # Average vLLM waiting request queue depth across pods in the release namespace.
-    vllmQueueWaitingThreshold: "2"
-    # Average backend KV-cache usage observed by kvrouter in the release namespace.
-    routerKVCacheUsageThreshold: "0.78"
+    # Target requests in flight (running + waiting) per backend pod. Set it to the
+    # concurrency one replica sustains within its latency SLO; the 4x L4 benchmark
+    # ran Qwen2.5-3B at 32 per replica.
+    inflightPerReplica: "32"
+    # Target KV-cache usage per pod (0-1); scales out before vLLM starts preempting.
+    kvCacheUsagePerReplica: "0.78"
   advanced:
     horizontalPodAutoscalerConfig:
       behavior:
@@ -122,3 +145,15 @@ keda:
             - type: Pods
               value: 1
               periodSeconds: 60
+
+# Prometheus Operator PodMonitor for the backend pods, which the KEDA triggers
+# query. Disable if your backends are already scraped (vLLM metrics must keep
+# their namespace and pod labels).
+backendPodMonitor:
+  enabled: true
+  selector:
+    app: vllm-inference
+  # Named container port serving /metrics.
+  port: http
+  interval: "5s"
+  labels: {}

@@ -1,0 +1,21 @@
+{{- if .Values.backendPodMonitor.enabled }}
+# Scrapes the backend (vLLM) pods so the KEDA Prometheus triggers have data.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "kvrouter.fullname" . }}-backends
+  namespace: {{ include "kvrouter.discoveryNamespace" . }}
+  labels:
+    {{- include "kvrouter.labels" . | nindent 4 }}
+    {{- with .Values.backendPodMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- required "backendPodMonitor.selector is required" .Values.backendPodMonitor.selector | toYaml | nindent 6 }}
+  podMetricsEndpoints:
+    - port: {{ .Values.backendPodMonitor.port }}
+      path: /metrics
+      interval: {{ .Values.backendPodMonitor.interval }}
+{{- end }}
