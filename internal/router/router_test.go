@@ -456,7 +456,9 @@ func TestDrainingUnhealthyAndPrefixEviction(t *testing.T) {
 
 	// Un-drain rep-0, then mark rep-1 unhealthy via telemetry.
 	r.SetDraining("rep-0", false)
-	r.UpdateTelemetry("rep-1", metrics.ReplicaTelemetry{Healthy: false})
+	for i := 0; i < UnhealthyAfterFailures; i++ {
+		r.UpdateTelemetry("rep-1", metrics.ReplicaTelemetry{Healthy: false})
+	}
 	dec, err = r.Route(hashes, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -754,4 +756,37 @@ func BenchmarkRoute(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestReplicaHealthDebounce(t *testing.T) {
+	rep := NewReplica("r1", "http://127.0.0.1:8001")
+	rep.UpdateTelemetry(metrics.ReplicaTelemetry{Running: 3, KVCacheUsage: 0.4, Healthy: true})
+
+	for i := 1; i < UnhealthyAfterFailures; i++ {
+		rep.UpdateTelemetry(metrics.ReplicaTelemetry{Healthy: false})
+		if !rep.IsHealthy() {
+			t.Fatalf("replica marked unhealthy after %d failure(s); want >= %d", i, UnhealthyAfterFailures)
+		}
+		if got := rep.Telemetry(); got.Running != 3 || got.KVCacheUsage != 0.4 {
+			t.Fatalf("last good telemetry not retained during transient failure: %+v", got)
+		}
+	}
+
+	rep.UpdateTelemetry(metrics.ReplicaTelemetry{Healthy: true, Running: 1})
+	rep.UpdateTelemetry(metrics.ReplicaTelemetry{Healthy: false})
+	if !rep.IsHealthy() {
+		t.Fatalf("a successful scrape must reset the failure count")
+	}
+
+	for i := 0; i < UnhealthyAfterFailures; i++ {
+		rep.UpdateTelemetry(metrics.ReplicaTelemetry{Healthy: false})
+	}
+	if rep.IsHealthy() {
+		t.Fatalf("replica still healthy after %d consecutive failures", UnhealthyAfterFailures+1)
+	}
+
+	rep.UpdateTelemetry(metrics.ReplicaTelemetry{Healthy: true})
+	if !rep.IsHealthy() {
+		t.Fatalf("replica should recover on the next successful scrape")
+	}
 }

@@ -25,10 +25,12 @@ func newFixture(t *testing.T) (*Handler, *router.Router, *metrics.RouterMetrics)
 		Running: 3, Waiting: 2, KVCacheUsage: 0.42,
 		PrefixCacheHits: 30, PrefixCacheQueries: 40, Healthy: true,
 	})
-	r.UpdateTelemetry("r2", metrics.ReplicaTelemetry{
-		Running: 1, Waiting: 0, KVCacheUsage: 0.9,
-		PrefixCacheHits: 10, PrefixCacheQueries: 60, Healthy: false,
-	})
+	for i := 0; i < router.UnhealthyAfterFailures; i++ {
+		r.UpdateTelemetry("r2", metrics.ReplicaTelemetry{
+			Running: 1, Waiting: 0, KVCacheUsage: 0.9,
+			PrefixCacheHits: 10, PrefixCacheQueries: 60, Healthy: false,
+		})
+	}
 	r.SetDraining("r2", true)
 	h := NewHandler(r, m, reg, "prefix+load")
 	h.now = func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }

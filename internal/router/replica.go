@@ -7,6 +7,12 @@ import (
 	"github.com/dasuzuki1/kvrouter/internal/metrics"
 )
 
+// UnhealthyAfterFailures is the number of consecutive failed telemetry scrapes required before a
+// replica is marked unhealthy. A single slow /metrics response (common on the busiest vLLM API
+// server under load) must not eject a replica from routing; hard connection failures are still
+// handled immediately by the proxy's pre-first-byte retry path.
+const UnhealthyAfterFailures = 3
+
 // Replica represents a single backend inference replica tracked by the router.
 type Replica struct {
 	ID  string
@@ -18,6 +24,8 @@ type Replica struct {
 	draining  bool
 	healthy   bool
 	telemetry metrics.ReplicaTelemetry
+	// scrapeFailures counts consecutive unhealthy telemetry updates (guarded by mu).
+	scrapeFailures int
 }
 
 // NewReplica constructs a healthy, non-draining Replica with the given ID and URL.
@@ -78,12 +86,23 @@ func (r *Replica) SetHealthy(healthy bool) {
 	r.mu.Unlock()
 }
 
-// UpdateTelemetry replaces the replica's scraped telemetry and updates its health status.
+// UpdateTelemetry applies a scrape result. A healthy result replaces the telemetry and resets the
+// failure count. An unhealthy result keeps the last good telemetry until UnhealthyAfterFailures
+// consecutive failures, then marks the replica unhealthy.
 func (r *Replica) UpdateTelemetry(t metrics.ReplicaTelemetry) {
 	r.mu.Lock()
-	r.telemetry = t
-	r.healthy = t.Healthy
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if t.Healthy {
+		r.scrapeFailures = 0
+		r.telemetry = t
+		r.healthy = true
+		return
+	}
+	r.scrapeFailures++
+	if r.scrapeFailures >= UnhealthyAfterFailures {
+		r.telemetry = t
+		r.healthy = false
+	}
 }
 
 // Telemetry returns a copy of the replica's latest scraped telemetry.
