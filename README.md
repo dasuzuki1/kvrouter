@@ -15,7 +15,7 @@ Standard L7 load balancers (round-robin, least-connections, Kubernetes `Service`
 - **Pooled-buffer OpenAI SSE streaming proxy**: `DisableCompression: true`, `sync.Pool`-backed 4 KiB buffers, immediate `http.Flusher` flush on every `\n\n` SSE frame, context cancellation propagation (aborts upstream decode on client disconnect), and transparent pre-first-byte retry on `503` / connection-refused.
 - **Embedded live observability Web UI (`GET /ui` & `GET /api/stats`)**: Zero-dependency HTML/JS dashboard embedded via `//go:embed` showing per-replica KV-cache usage, queue depth, in-flight SSE streams, prefix hit rates, TTFT P50/P95/P99 latency, and routing decision breakdowns in real time.
 - **Zero-dependency Kubernetes `EndpointSlice` discovery (`internal/discovery`)**: Watches `discovery.k8s.io/v1` `EndpointSlices` directly over stdlib HTTPS (with projected ServiceAccount token rotation, 410 relist recovery, and exponential backoff), gracefully draining terminating/not-ready pods out of the hash ring and `PrefixStore` without dropping in-flight SSE streams.
-- **Real local & GPU model support (`vLLM`, `llama-server`, `ollama`)**: Validated end-to-end against live `vLLM` (2× isolated NVIDIA T4 GPUs) as well as OpenAI-compatible `llama.cpp` (`llama-server`) and `ollama` backends (`scripts/demo_llama.sh`, `scripts/bench_real.sh`).
+- **Real local & GPU model support (`vLLM`, `llama-server`, `ollama`)**: Validated end-to-end against live `vLLM` (4× isolated NVIDIA L4 and 2× NVIDIA T4 GPUs) as well as OpenAI-compatible `llama.cpp` (`llama-server`) and `ollama` backends (`scripts/demo_llama.sh`, `scripts/bench_real.sh`).
 - **KV-cache pressure autoscaling**: Kubernetes Helm chart with Prometheus `ServiceMonitor` and KEDA `ScaledObject` scaling inference pods on `vllm:gpu_cache_usage_perc` and `vllm:num_requests_waiting` (with fast scale-up and 300s anti-thrashing scale-down) rather than CPU utilization.
 
 ---
@@ -42,50 +42,112 @@ flowchart LR
 
 ## Benchmarks
 
-### Real-Hardware Benchmark — 2× Isolated `vLLM` Replicas on 2× NVIDIA T4 (Kaggle)
-Reproducible via [`benchmarks/kaggle_t4x2_vllm.ipynb`](benchmarks/kaggle_t4x2_vllm.ipynb). Two live `vLLM` replicas (`Qwen/Qwen2.5-3B-Instruct`, `--enable-prefix-caching`, `--num-gpu-blocks-override 1500` ≈ 24k KV tokens ≈ 10 prompts/replica, `--max-model-len 4096`), pinned **1 replica per physical NVIDIA T4 GPU** (`CUDA_VISIBLE_DEVICES=0` and `1`), evaluated across **48 distinct ~2.4k-token shared system prompts** to force genuine LRU eviction (`240` streaming requests/policy, `-kv-threshold 0.90`, `-bounded-load 1.25`). The `least-connections` baseline reflects the post-[`cf0fad7`](https://github.com/dasuzuki1/kvrouter/commit/cf0fad7) fair tie-breaking re-run.
+### Real-Hardware Benchmark — 4× Isolated `vLLM` Replicas on 4× NVIDIA L4 (Modal, 5 paired seeds)
+Reproduce with [`scripts/modal_bench.py`](scripts/modal_bench.py) (runner) and [`scripts/analyze_bench.py`](scripts/analyze_bench.py) (statistics). Four `vLLM 0.35.0` replicas (`Qwen/Qwen2.5-3B-Instruct`, `--enable-prefix-caching`, `--num-gpu-blocks-override 1500` ≈ 24k KV tokens/replica), **1 replica per physical L4**, behind `kvrouter`. Closed loop at **128 concurrent streaming requests**, **3,000 requests per run** (first 400 excluded as warmup), output length uniform 16–64 tokens, 96 distinct ~1.94k-token system prompts. Every policy receives the **identical seeded request trace** (paired design); policy order follows a Latin square across seeds. Per-request logs, per-replica vLLM counters and the full analysis are in [`benchmarks/results/l4x4/final_l4x4_c128_audited/`](benchmarks/results/l4x4/final_l4x4_c128_audited/) ([`summary.md`](benchmarks/results/l4x4/final_l4x4_c128_audited/summary.md)).
 
-#### Scenario B — 70% Hot-Prefix Burst (`concurrency = 16`, `240 reqs/policy`)
+**Statistics:** each comparison is computed per seed on the same workload, then tested across the 5 seeds with a paired t-test (Holm-corrected over 8 pre-registered primary comparisons, 95% t-intervals). An exact sign-flip test is reported as a robustness check; with 5 seeds it cannot go below p = 0.0625, and every primary effect has the same sign on **5/5 seeds**. All runs: **0 errors, 0 vLLM preemptions**.
+
+#### Scenario A — Shared-Prefix RAG (Zipf `s = 1.1` over 96 prompts) — mean `[min–max]` over 5 seeds
+
+| Policy | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | KV hit (tokens) | Uncached prefill tokens / req |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `least-connections` | 192ms `[166–219]` | 588ms `[575–603]` | 802ms | 43.7 | 83.2% | 326 |
+| `round-robin` | 187ms `[178–197]` | 589ms `[569–605]` | 821ms | 41.7 | 83.1% | 328 |
+| `prefix-only` | 201ms `[154–306]` | 324ms `[271–386]` | 451ms | 49.1 `[37.0–58.2]` | 98.3% | 33 |
+| **`prefix+load`** | **140ms** `[139–141]` | **182ms** `[176–185]` | **374ms** | **66.7** `[66.3–67.5]` | **98.3%** | **34** (−89.7% vs RR) |
+
+#### Scenario B — 70% Hot-Prompt Burst — mean `[min–max]` over 5 seeds
+
+| Policy | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | KV hit (tokens) | Replica share % |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `least-connections` | 144ms | 380ms `[377–385]` | 585ms | 56.8 | 92.7% | 25 / 25 / 25 / 25 |
+| `round-robin` | 146ms | 397ms `[382–421]` | 580ms | 53.8 | 92.7% | 25 / 25 / 25 / 25 |
+| `prefix-only` | 370ms | 476ms `[404–574]` | 682ms | 30.0 `[27.0–31.1]` | 97.4% | 36 / 26 / 19 / 20 (per-run hot replica up to 75%) |
+| **`prefix+load`** | 145ms | **310ms** `[283–340]` | **387ms** | **65.3** `[63.1–66.6]` | **97.3%** | 23 / 25 / 26 / 27 |
+
+#### Pre-registered primary comparisons (`prefix+load` vs. baseline, paired over 5 seeds)
+
+| Scenario | Metric | Comparison | Effect | 95% CI | Holm p |
+| --- | --- | --- | ---: | --- | ---: |
+| B | P95 TTFT | vs `round-robin` | **−22.0%** | [−30.1, −12.9]% | 0.007 |
+| B | P95 TTFT | vs `prefix-only` | **−34.5%** | [−46.7, −19.4]% | 0.007 |
+| B | Throughput | vs `round-robin` | **+21.4%** | [+17.5, +25.5]% | 0.0003 |
+| A | P95 TTFT | vs `round-robin` | **−69.2%** | [−70.4, −68.0]% | < 0.0001 |
+| A | KV hit (tokens) | vs `round-robin` | **+15.2 pp** | [+14.3, +16.1] pp | < 0.0001 |
+| B | KV hit (tokens) | vs `round-robin` | **+4.6 pp** | [+4.4, +4.8] pp | < 0.0001 |
+| A | Uncached prefill tokens / req | vs `round-robin` | **−89.7%** | [−90.6, −88.8]% | < 0.0001 |
+| B | Uncached prefill tokens / req | vs `round-robin` | **−62.9%** | [−64.4, −61.4]% | < 0.0001 |
+
+- **Prefix affinity without the hotspot:** in the 70% hot-prompt burst, `prefix-only` matches `prefix+load`'s cache hit rate but piles traffic onto one GPU and its throughput collapses to 30 req/s. `prefix+load` keeps the same hit rate, spreads load evenly via bounded-load spillover, and delivers **+118% throughput** and **−35% P95 TTFT** vs. `prefix-only`.
+- **vs. KV-blind balancers:** in the eviction-heavy RAG workload, `prefix+load` cuts P95 TTFT by **69%** and raises throughput by **60%** vs. `round-robin` (exploratory, uncorrected: −69% P95 and +53% throughput vs. `least-connections`), because it computes **~90% fewer uncached prefill tokens** per request.
+- **Router prediction accuracy:** the router's byte-chunk prefix predictor tracked vLLM's measured prefix-cache hit rate within **0.9 pp** (this includes a ~1–3 pp structural offset from 256-byte chunks vs. 16-token blocks, equal across policies).
+- **Caveats:** a single model size (3B), GPU type and concurrency level (128); "uncached prefill tokens" counts vLLM's first admission of each request (post-preemption re-prefill is excluded, and there were no preemptions). Exploratory comparisons and full per-seed values are in [`summary.md`](benchmarks/results/l4x4/final_l4x4_c128_audited/summary.md).
+
+#### Benchmark-harness bugs found and fixed before these numbers
+Three independent audits of the harness (one Sonnet-class, two Opus) preceded this run. The most consequential findings:
+1. **Client-side queueing artifact:** the original Python benchmark client (`httpx`) stalled for seconds when ~100+ streaming requests shared keep-alive connections to one host. Behind `kvrouter` this produced periodic "convoy" bursts (P95 TTFT ≈ 6 s for every policy). Proven locally against mock replicas (P50 1.1 s → 17 ms with `aiohttp`, same router and backends); inference traffic now uses `aiohttp`.
+2. **Policy-dependent prompt length:** the policy name leaked into the per-run prompt tag, shifting KV-block alignment for one policy. Tags are now fixed-width and policy-independent, and the analyzer asserts equal tokenized prompt length across policies.
+3. **Anti-conservative statistics:** a percentile bootstrap over 5 seeds produced 11–17% false positives at nominal 5% in simulation; replaced by the seed-level paired t-test above.
+4. **Router fix:** a single slow `/metrics` scrape (2 s timeout) marked a replica unhealthy and removed it from routing; replicas are now ejected only after 3 consecutive failed scrapes (`internal/router/replica.go`, with tests).
+
+### Earlier Real-Hardware Benchmark — 2× Isolated `vLLM` Replicas on 2× NVIDIA T4 (Kaggle)
+> **Superseded by the 4× L4 results above.** These single-session numbers were measured with the earlier `httpx`-based client (see harness bug #1; its effect is smaller at the 12–16 concurrency used here, but not zero), with 2 replicas and 1–3 seeds, and without the paired statistics. Kept for history.
+
+Reproducible via [`benchmarks/kaggle_t4x2_vllm.ipynb`](benchmarks/kaggle_t4x2_vllm.ipynb). Two live `vLLM` replicas (`Qwen/Qwen2.5-3B-Instruct`, `--enable-prefix-caching`, `--num-gpu-blocks-override 1500` ≈ 24k KV tokens ≈ 10 prompts/replica, `--max-model-len 4096`), pinned **1 replica per physical NVIDIA T4 GPU** (`CUDA_VISIBLE_DEVICES=0` and `1`), evaluated across **48 distinct ~2.4k-token shared system prompts** to force genuine LRU eviction (`-kv-threshold 0.90`, `-bounded-load 1.25`).
+
+All Scenario A/B and concurrency-sweep numbers below come from **one headless Kaggle session at commit [`54283c3`](https://github.com/dasuzuki1/kvrouter/commit/54283c3)** (includes the [`cf0fad7`](https://github.com/dasuzuki1/kvrouter/commit/cf0fad7) fair least-loaded tie-breaking fix). Raw results: [`benchmarks/results/scenarios_ab_t4x2.json`](benchmarks/results/scenarios_ab_t4x2.json), [`benchmarks/results/concurrency_sweep_t4x2.json`](benchmarks/results/concurrency_sweep_t4x2.json).
+
+#### Scenario B — 70% Hot-Prefix Burst (`concurrency = 16`, `240 reqs/policy`, `seed = 42`)
 70% of concurrent traffic targets a single hot system prompt while the remaining 30% follows Zipf (`s = 1.1`) across 48 prefixes:
 
 | Policy | vLLM KV Hit % | Pred. Accuracy | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | Errors | Spillovers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `least-connections` | 81.7% | — | 1583.6ms | 4307.0ms | **4588.2ms** | 4.53 | 0 | 0 |
-| `round-robin` | 82.5% | — | **323.3ms** | 3264.6ms | 5648.2ms | 4.50 | 0 | 0 |
-| `prefix-only` | **86.3%** | **99.9%** (-0.1 pp) | 511.9ms | 3487.7ms | 4875.3ms | 4.12 | 0 | 0 |
-| **`prefix+load`** | 83.7% | 99.6% (+0.4 pp) | 506.7ms | **2997.7ms** | 5142.7ms | **4.84** | **0** | **10** |
+| `least-connections` | 82.5% | — | 1437.9ms | 3051.3ms | **4237.3ms** | 4.83 | 0 | 0 |
+| `round-robin` | 82.9% | — | **324.0ms** | 3077.7ms | 5180.9ms | 4.68 | 0 | 0 |
+| `prefix-only` | **87.0%** | 99.2% (-0.8 pp) | 405.5ms | 3240.9ms | 5974.9ms | 4.59 | 0 | 0 |
+| **`prefix+load`** | 86.1% | **99.7%** (-0.3 pp) | 367.0ms | **2901.5ms** | 4288.7ms | **5.62** | **0** | **4** |
 
-- **Spillover thesis validated on real GPUs:** `prefix+load` delivers the lowest **P95 TTFT (`2997.7ms`)** — **-14.0% vs. `prefix-only`**, **-30.4% vs. `least-connections`**, and **-8.2% vs. `round-robin`** — while achieving the highest throughput (**`4.84 req/s`**, **+17.5% vs. `prefix-only`**) with `0` errors across `10` bounded-load spillovers.
-- **Router KV prediction accuracy:** `kvrouter`'s byte-chunk prefix predictor tracked vLLM's actual block-level prefix-cache hit counter within **0.1–0.4 pp** (**99.6–99.9% accuracy**; `—` for KV-blind policies that do not run prefix prediction).
+- **Spillover thesis on real GPUs:** `prefix+load` delivers the lowest **P95 TTFT (`2901.5ms`)** — **-10.5% vs. `prefix-only`**, **-4.9% vs. `least-connections`**, **-5.7% vs. `round-robin`** — and the highest throughput (**`5.62 req/s`**: **+22.4% vs. `prefix-only`**, **+16.4% vs. `least-connections`**, **+20.1% vs. `round-robin`**) with `0` errors across `4` bounded-load spillovers.
+- **Tail protection vs. pure prefix affinity:** P99 TTFT drops **-28.2%** (`5974.9ms → 4288.7ms`) while keeping KV hit rate within `0.9 pp` of `prefix-only` (`86.1%` vs. `87.0%`, vs. `82.5–82.9%` for KV-blind policies). `least-connections` keeps a marginally lower P99 (`4237.3ms`, -1.2%).
+- **Router KV prediction accuracy:** `kvrouter`'s byte-chunk prefix predictor tracked vLLM's actual block-level prefix-cache hit counter within **0.1–0.8 pp** across both scenarios (**99.2–99.9% accuracy**; `—` for KV-blind policies that do not run prefix prediction).
 
-#### Scenario A — Eviction-Heavy Shared-Prefix RAG (`Zipf s = 1.1`, `concurrency = 12`, `240 reqs/policy`)
+#### Scenario A — Eviction-Heavy Shared-Prefix RAG (`Zipf s = 1.1`, `concurrency = 12`, `240 reqs/policy`, `seed = 42`)
 
 | Policy | vLLM KV Hit % | Pred. Accuracy | P50 TTFT | P95 TTFT | P99 TTFT | Throughput (req/s) | Errors | Spillovers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `least-connections` | 70.0% | — | 1534.7ms | 4179.5ms | 6570.0ms | 3.16 | 0 | 0 |
-| `round-robin` | 71.6% | — | 818.7ms | **3172.8ms** | 7494.6ms | 3.05 | 0 | 0 |
-| `prefix-only` | **79.8%** | **99.4%** (+0.7 pp) | **307.4ms** | 4237.7ms | **5747.0ms** | **3.72** | 0 | 0 |
-| **`prefix+load`** | 75.6% | **99.4%** (+0.6 pp) | 862.1ms | 4412.5ms | 5871.3ms | 3.60 | **0** | **15** |
+| `least-connections` | 71.4% | — | 1420.4ms | 3829.6ms | 5843.8ms | 3.52 | 0 | 0 |
+| `round-robin` | 73.5% | — | 578.1ms | **2947.1ms** | **5727.1ms** | 3.33 | 0 | 0 |
+| `prefix-only` | **80.5%** | **99.9%** (-0.1 pp) | 315.6ms | 3833.7ms | 8160.3ms | 3.35 | 0 | 0 |
+| **`prefix+load`** | 75.1% | **99.9%** (-0.1 pp) | **287.2ms** | 4294.7ms | 6805.3ms | **3.65** | **0** | **18** |
 
-- Under genuine KV eviction (`48` prefixes > `20`-prompt aggregate cache), prefix-aware routing raises vLLM's real KV hit rate by **+5.6 to +9.8 pp** (`70.0% → 75.6–79.8%`) and boosts throughput by **+14–18%** (`3.16 → 3.60–3.72 req/s`), with **99.4%** router prediction accuracy.
+- Under genuine KV eviction (`48` prefixes > `20`-prompt aggregate cache), prefix-aware routing raises vLLM's real KV hit rate by **+3.7 to +9.1 pp** over `least-connections` (`71.4% → 75.1–80.5%`) with **99.9%** router prediction accuracy.
+- `prefix+load` posts the best **P50 TTFT** (`287.2ms`, **-79.8% vs. `least-connections`**) and highest throughput (`3.65 req/s`, **+3.7% vs. `least-connections`**, **+9.6% vs. `round-robin`**), and cuts `prefix-only`'s P99 by **-16.6%**. It does **not** win P95 here: `round-robin` has the lowest P95 (`2947.1ms`) and `prefix+load` the highest (`4294.7ms`), the cost of cold-prefix spillovers under heavy eviction.
 
 #### Real-GPU 3-Seed Concurrency Sweep (2× Isolated NVIDIA T4, `Qwen2.5-3B-Instruct`)
-`144` streaming requests/run × `3` seeds (`1, 2, 3`) on Scenario A (`48` prefixes, `Zipf s = 1.1`, P95 TTFT mean `[min–max]` in ms):
+`64` streaming requests/run × `3` seeds (`1, 2, 3`) on Scenario A (`48` prefixes, `Zipf s = 1.1`), P95 TTFT mean `[min–max]` in ms:
 
 | Concurrency | `least-connections` | `round-robin` | `prefix-only` | **`prefix+load`** |
 | ---: | ---: | ---: | ---: | ---: |
-| 4 | 2915.8 `[2832.7–2971.2]` | **1775.3** `[1737.7–1796.3]` | 2570.6 `[2236.3–2743.4]` | 2863.7 `[2811.4–2929.0]` |
-| 8 | 3817.6 `[3198.4–4331.1]` | **3111.5** `[2726.0–3708.7]` | 3571.7 `[2975.9–4111.5]` | 3782.0 `[3046.8–4269.9]` |
-| 12 | 5883.9 `[5781.1–6003.9]` | **3882.1** `[3020.2–4377.8]` | 5394.4 `[4397.3–6515.6]` | 5343.9 `[4867.9–5700.9]` |
-| 16 | 6434.8 `[5862.0–7284.1]` | 6280.4 `[5889.3–6968.5]` | 6912.7 `[5716.0–8146.0]` | **5259.4** `[4428.1–5932.5]` |
+| 4 | 2804.2 `[2643.5–2940.5]` | **1834.6** `[1777.9–1895.1]` | 2867.8 `[2823.6–2932.8]` | 2932.6 `[2873.5–2992.2]` |
+| 8 | 4102.4 `[3645.2–4385.3]` | 3950.1 `[3895.5–4009.6]` | 5210.2 `[4021.6–5855.3]` | **3734.3** `[3277.8–3975.6]` |
+| 12 | 6041.5 `[5574.2–6664.9]` | 5757.4 `[5423.0–5981.4]` | **5125.2** `[4244.9–5860.2]` | 5803.0 `[4482.1–7343.2]` |
+| 16 | **7475.1** `[6744.8–8813.0]` | 7506.9 `[6854.2–8726.6]` | 7582.0 `[5868.9–8803.1]` | 8157.3 `[7301.8–8768.4]` |
 
-- At saturation (`concurrency = 16`), **`prefix+load` separates cleanly from every other policy**, cutting 3-seed mean P95 TTFT by **-23.9% vs. `prefix-only`** (`5259ms` vs. `6913ms`), **-18.3% vs. `least-connections`** (`6435ms`), and **-16.3% vs. `round-robin`** (`6280ms`), while maintaining **69.1% KV hit rate** and **`3.29 req/s`** (vs. `2.97` `least-connections` / `2.81` `round-robin`).
+| Concurrency | KV Hit % (LC / RR / prefix-only / **prefix+load**) | Throughput req/s (LC / RR / prefix-only / **prefix+load**) |
+| ---: | ---: | ---: |
+| 4 | 46.5 / 47.1 / 60.4 / **57.8** | 1.51 / 1.65 / 1.62 / **1.60** |
+| 8 | 47.6 / 46.0 / 60.4 / **52.2** | 1.94 / 1.95 / 2.03 / **2.08** |
+| 12 | 47.0 / 46.5 / 60.4 / **53.7** | 2.11 / 2.04 / 2.48 / **2.36** |
+| 16 | 46.0 / 45.5 / 60.4 / **55.2** | 2.18 / 2.01 / 2.35 / **2.48** |
 
-![P95 TTFT vs. Concurrency on 2x Isolated NVIDIA T4](benchmarks/p95_ttft_vs_concurrency_t4x2.png)
+- With only `64` requests/run, seed-to-seed spread is large and the P95 min–max ranges overlap heavily at `concurrency ≥ 12`, so **no policy separates cleanly on P95** in this eviction-heavy sweep. `prefix+load` has the lowest mean P95 at `concurrency = 8` (**-9.0% vs. `least-connections`**, **-5.5% vs. `round-robin`**, **-28.3% vs. `prefix-only`**) but the highest at `concurrency = 16`.
+- The consistent signals are cache locality and throughput: prefix-aware policies hold **52–60% KV hit rate vs. 45–48%** for KV-blind policies at every concurrency, and `prefix+load` has the highest throughput at `concurrency = 16` (`2.48 req/s`, **+13.8% vs. `least-connections`**, **+23.4% vs. `round-robin`**).
 
-*(Note: the table's `least-connections` column uses the corrected post-`cf0fad7` fair tie-breaking re-run; the chart plots the initial 2× T4 sweep run.)*
+![P95 TTFT vs. Concurrency on 2x Isolated NVIDIA T4](benchmarks/results/p95_ttft_vs_concurrency_t4x2.png)
 
 #### Real-GPU 3×3 Threshold Sensitivity Sweep (`prefix+load`, Scenario B, 2× T4)
+*(From an earlier Kaggle session; not re-run in the `54283c3` session above.)*
+
 `192` streaming requests/cell, `concurrency = 16`, `seed = 42` across `kvThreshold ∈ {0.80, 0.90, 0.95}` × `boundedLoad ∈ {1.25, 1.50, 1.80}`:
 
 | KV Threshold | Bounded Load | vLLM KV Hit % | Pred. Accuracy | P95 TTFT | Throughput (req/s) | Errors | Spillovers |
@@ -305,7 +367,8 @@ See [deploy/helm/README.md](deploy/helm/README.md) for full Helm and KEDA config
 ├── .golangci.yml       # Strict golangci-lint configuration (errcheck, govet, staticcheck, noctx, ...)
 ├── benchmarks/
 │   ├── colab_t4_vllm.ipynb    # Real-GPU 2x vLLM on 1x T4 (Colab) benchmark notebook
-│   └── kaggle_t4x2_vllm.ipynb # Real-GPU 2x vLLM on 2x T4 (Kaggle) eviction, burst & sweep notebook
+│   ├── kaggle_t4x2_vllm.ipynb # Real-GPU 2x vLLM on 2x T4 (Kaggle) eviction, burst & sweep notebook
+│   └── results/               # 4x L4 paired results (l4x4/) + earlier 2x T4 Kaggle JSONs
 ├── cmd/
 │   ├── bench/          # Deterministic end-to-end workload, prediction accuracy & sweep harness
 │   ├── kvrouter/       # Production L7 prefix-aware router binary
@@ -322,6 +385,9 @@ See [deploy/helm/README.md](deploy/helm/README.md) for full Helm and KEDA config
 ├── scripts/
 │   ├── bench_real.sh   # Real-model (llama-server / ollama) strategy comparison benchmark
 │   ├── bench_client.py # Stdlib-only streaming OpenAI benchmark client
+│   ├── paired_bench.py # Paired, per-request-logged live vLLM benchmark (aiohttp client)
+│   ├── modal_bench.py  # Modal runner: one 4x L4 container per seed
+│   ├── analyze_bench.py # Seed-level paired t-test / sign-flip / Holm analysis
 │   ├── demo_llama.sh   # Local multi-replica llama-server + kvrouter demo script
 │   ├── ollama_shim.py  # Lightweight Prometheus /metrics shim for bare ollama backends
 │   └── verify_formal.py # Z3 SMT formal proofs for 5 routing & prefix-store invariants
